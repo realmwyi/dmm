@@ -500,7 +500,10 @@ impl App {
         let (tx, tw) = (self.p(12), view.w - self.p(24));
         let mut y = view.y + self.p(4) - self.scroll;
         y += self.canvas.paragraph(R::new(tx, y, tw, 0), &item.name, Font::Bold, TEXT) + self.p(2);
-        let info = format!("{} · {} downloads · {} likes", item.author, item.downloads, item.likes);
+        let mut info = format!("{} · {} likes", item.author, item.likes);
+        if item.downloads > 0 {
+            info.push_str(&format!(" · {} downloads", item.downloads));
+        }
         y += self.canvas.paragraph(R::new(tx, y, tw, 0), &info, Font::Small, DIM) + self.p(8);
         if let Some(e) = error {
             y += self.canvas.paragraph(R::new(tx, y, tw, 0), &e, Font::Normal, BAD);
