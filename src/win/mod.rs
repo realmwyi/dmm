@@ -121,7 +121,7 @@ pub struct App {
     pub stamp: Option<std::time::SystemTime>,
     pub browse: Browse,
     pub thumbs: HashMap<String, Option<img::Img>>,
-    pub dmm_dir: Option<PathBuf>,
+    pub dmm_dirs: Vec<PathBuf>,
     /// Work that opens a Windows dialog, run once the app isn't borrowed.
     later: Vec<Box<dyn FnOnce()>>,
     tx: Sender<Done>,
@@ -353,7 +353,7 @@ pub fn run() {
             stamp: None,
             browse: Browse { items: Vec::new(), page: 0, more: false, loading: false, error: None, kind: "Mod", category: None, hero: None, sort: gb::Sort::Popular, categories: Vec::new(), heroes: Vec::new(), detail: None, configs: false, seq: 0, started: false },
             thumbs: HashMap::new(),
-            dmm_dir: None,
+            dmm_dirs: Vec::new(),
             later: Vec::new(),
             tx,
             rx,

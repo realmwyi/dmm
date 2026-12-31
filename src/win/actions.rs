@@ -76,13 +76,13 @@ impl App {
             }
         }
         let roots: Vec<PathBuf> = ["DMM_APPDATA", "LOCALAPPDATA", "APPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
-        self.dmm_dir = import::find(&roots);
+        self.dmm_dirs = import::find(&roots);
         self.check_game();
         if self.core.game().is_err() {
             if self.dialog.is_none() {
                 self.confirm("Deadlock wasn't found. Choose its folder?", "Choose", |a| a.choose_game());
             }
-        } else if self.dmm_dir.is_some() && !self.core.state.offered_import && self.core.state.mods.is_empty() {
+        } else if !self.dmm_dirs.is_empty() && !self.core.state.offered_import && self.core.state.mods.is_empty() {
             self.core.state.offered_import = true;
             let _ = self.core.save();
             self.confirm("Import your Deadlock Mod Manager library?", "Import", |a| a.import_dmm());
@@ -150,10 +150,7 @@ impl App {
     }
 
     pub fn import_dmm(&mut self) {
-        let Some(dir) = self.dmm_dir.clone() else {
-            return self.alert("Deadlock Mod Manager wasn't found on this PC");
-        };
-        match self.core.import_dmm(&dir) {
+        match self.core.import_dmm(&self.dmm_dirs.clone()) {
             Ok(r) => {
                 let mut text = format!("Imported mods: {}, profiles: {}", r.mods, r.profiles);
                 if !self.core.foreign().is_empty() {
@@ -782,7 +779,7 @@ impl App {
 
     pub fn settings_menu(&mut self) {
         let mut items: Vec<(String, bool, Act)> = vec![("Game folder".into(), false, act(|a| a.choose_game()))];
-        if self.dmm_dir.is_some() {
+        if !self.dmm_dirs.is_empty() {
             items.push(("Import from DMM".into(), false, act(|a| a.import_dmm())));
         }
         items.push(("Open app folder".into(), false, act(|a| {

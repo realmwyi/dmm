@@ -14,6 +14,7 @@ impl Core {
 
     /// Takes a gameinfo.gi, or an archive holding one. Nothing else is kept.
     pub fn add_config(&mut self, source: &Path, name: &str, made: u64) -> Result<String> {
+        self.check_closed()?;
         let staging = self.data.join("staging").join(unique_id());
         let result = (|| {
             let files = archive::extract(source, &staging, Want::GameInfo)?;

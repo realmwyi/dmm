@@ -20,9 +20,17 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// DMM's data folder, wherever Windows put it.
-pub fn find(roots: &[PathBuf]) -> Option<PathBuf> {
-    roots.iter().map(|r| r.join(FOLDER)).find(|d| d.join("state.json").is_file())
+/// DMM's data folders. Its settings can be in Roaming while the mods are in
+/// Local, so every one that exists is returned, the one with settings first.
+pub fn find(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = roots.iter().map(|r| r.join(FOLDER)).filter(|d| d.is_dir()).collect();
+    out.sort_by_key(|d| !d.join("state.json").is_file());
+    out.dedup();
+    if out.first().is_some_and(|d| d.join("state.json").is_file()) {
+        out
+    } else {
+        Vec::new()
+    }
 }
 
 fn str_list(v: &Value, key: &str) -> Vec<String> {
@@ -126,7 +134,8 @@ fn locate(addons: &Path, folder: Option<&str>, stores: &[PathBuf], id: &str, man
 }
 
 impl Core {
-    pub fn import_dmm(&mut self, dmm: &Path) -> Result<Report> {
+    pub fn import_dmm(&mut self, folders: &[PathBuf]) -> Result<Report> {
+        let dmm = folders.first().ok_or("Deadlock Mod Manager wasn't found on this PC")?;
         self.check_closed()?;
         let addons = self.addons()?;
         let state = read_json(&dmm.join("state.json")).ok_or("Couldn't read Deadlock Mod Manager's data")?;
@@ -136,7 +145,7 @@ impl Core {
         if let Some(custom) = state.get("mods_store_location").and_then(Value::as_str) {
             stores.push(PathBuf::from(custom));
         }
-        stores.push(dmm.join("mods"));
+        stores.extend(folders.iter().map(|d| d.join("mods")));
 
         let local = config.get("localMods").and_then(Value::as_array).cloned().unwrap_or_default();
         let active = config.get("activeProfileId").and_then(Value::as_str).unwrap_or("default");

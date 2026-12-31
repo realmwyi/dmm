@@ -24,3 +24,11 @@ From Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs mingw-
 `cargo test` runs the core tests.
 
 RAR support uses the UnRAR source, under its own license (free to use for extraction).
+
+## Measure
+
+On your own PC, this writes startup time and memory to a file and closes after two seconds:
+
+```
+set DMM_TIMING=%TEMP%\dmm-timing.txt && dmm.exe
+```

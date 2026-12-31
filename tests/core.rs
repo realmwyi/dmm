@@ -352,13 +352,26 @@ fn imports_from_deadlock_mod_manager_without_touching_it() {
     snapshot(&moved, &mut before);
     snapshot(&addons, &mut before);
 
-    assert_eq!(import::find(&[s.root.join("appdata")]).unwrap(), dmm);
+    // Settings in one app data folder, downloaded mods in another.
+    let local_dmm = s.root.join("local").join(import::FOLDER);
+    fs::create_dir_all(local_dmm.join("mods/444/files")).unwrap();
+    fs::write(local_dmm.join("mods/444/files/split.vpk"), vpk::build(&["e/e.txt"])).unwrap();
+    let state = fs::read_to_string(dmm.join("state.json")).unwrap();
+    let extra = state.replace("\\\"remoteId\\\":\\\"333\\\"", "\\\"remoteId\\\":\\\"333\\\"},{\\\"remoteId\\\":\\\"444\\\",\\\"name\\\":\\\"Split\\\"");
+    assert_ne!(state, extra);
+    fs::write(dmm.join("state.json"), extra).unwrap();
+    before.clear();
+    snapshot(&dmm, &mut before);
+    snapshot(&moved, &mut before);
+    snapshot(&addons, &mut before);
+    let folders = import::find(&[s.root.join("local"), s.root.join("appdata")]);
+    assert_eq!(folders, [dmm.clone(), local_dmm]);
     let mut c = s.core();
-    let r = c.import_dmm(&dmm).unwrap();
-    assert_eq!((r.mods, r.profiles), (4, 2), "{:?}", r.skipped);
+    let r = c.import_dmm(&folders).unwrap();
+    assert_eq!((r.mods, r.profiles), (5, 2), "{:?}", r.skipped);
     let mut names: Vec<&str> = c.state.mods.values().map(|m| m.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["Cool Skin", "Downloaded Only", "Off Mod", "Voice"]);
+    assert_eq!(names, ["Cool Skin", "Downloaded Only", "Off Mod", "Split", "Voice"]);
     let skin = c.state.mods.values().find(|m| m.name == "Cool Skin").unwrap();
     assert_eq!((skin.units[0].label.as_str(), skin.hero.as_deref()), ("cool_skin_dir.vpk", Some("Haze")));
     let p = &c.state.profiles[0];
