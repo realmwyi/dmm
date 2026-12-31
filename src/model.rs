@@ -1,0 +1,97 @@
+//! Everything saved in state.json.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct State {
+    pub game: Option<PathBuf>,
+    pub mods: BTreeMap<String, Mod>,
+    pub profiles: Vec<Profile>,
+    pub active: usize,
+    /// Files this app owns in the game's addons folder.
+    pub deployed: Vec<Deployed>,
+    /// Set while the addons folder is being changed, so a crash is repaired.
+    pub dirty: bool,
+    pub configs: Vec<Config>,
+    pub config_on: Option<String>,
+    /// Hash of the gameinfo.gi written for the active config.
+    pub config_hash: String,
+    pub offered_import: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Mod {
+    pub name: String,
+    /// Set only for hero skins.
+    pub hero: Option<String>,
+    pub gb: Option<Source>,
+    /// Version folder inside store/<id>.
+    pub dir: String,
+    pub units: Vec<Unit>,
+    pub previous: Option<Box<Version>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Version {
+    pub dir: String,
+    pub units: Vec<Unit>,
+    pub gb: Option<Source>,
+}
+
+/// Where on GameBanana a mod came from.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Source {
+    /// "Mod" or "Sound".
+    pub kind: String,
+    pub id: u64,
+    pub file_id: u64,
+    pub file_name: String,
+    pub file_date: u64,
+}
+
+/// One VPK as the game sees it: a main file and any numbered parts.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Unit {
+    pub file: String,
+    /// (part number such as "000", file)
+    pub parts: Vec<(String, String)>,
+    pub label: String,
+    pub on: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    /// In load order; earlier wins.
+    pub mods: Vec<Entry>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Entry {
+    pub id: String,
+    pub on: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct Deployed {
+    pub name: String,
+    pub src: String,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Config {
+    pub id: String,
+    pub name: String,
+    /// When the config itself was made, Unix seconds. 0 if unknown.
+    pub made: u64,
+}
