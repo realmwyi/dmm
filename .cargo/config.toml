@@ -1,0 +1,10 @@
+# compat/ fixes header-name case when cross-compiling from Linux.
+[env]
+CPLUS_INCLUDE_PATH = { value = "compat", relative = true }
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# No Visual C++ runtime needed on friends' PCs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

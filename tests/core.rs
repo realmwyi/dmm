@@ -272,6 +272,9 @@ fn performance_configs() {
     c.restore_config().unwrap();
     assert_eq!(read(), STOCK);
 
+    let renamed = s.root.join("src/lowspec.gi");
+    fs::write(&renamed, STOCK).unwrap();
+    c.add_config(&renamed, "lowspec", 0).unwrap();
     c.use_config(&id).unwrap();
     // A game update replaces the file.
     let updated = STOCK.replace("fps_max 400", "fps_max 500").replace("game \"citadel\"", "game \"citadel\"\r\n\tNewThing 1");
@@ -358,7 +361,7 @@ fn imports_from_deadlock_mod_manager_without_touching_it() {
     assert_eq!(names, ["Cool Skin", "Downloaded Only", "Off Mod", "Voice"]);
     let skin = c.state.mods.values().find(|m| m.name == "Cool Skin").unwrap();
     assert_eq!((skin.units[0].label.as_str(), skin.hero.as_deref()), ("cool_skin_dir.vpk", Some("Haze")));
-    let p = &c.state.profiles[1];
+    let p = &c.state.profiles[0];
     assert_eq!(p.name, "DMM Default");
     let on: Vec<&str> = p.mods.iter().filter(|e| e.on).map(|e| c.state.mods[&e.id].name.as_str()).collect();
     assert_eq!(on, ["Cool Skin"]);

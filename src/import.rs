@@ -147,6 +147,7 @@ impl Core {
         // The active profile first, so its file names win.
         profiles.sort_by_key(|p| (p.0 != active, p.0.clone()));
 
+        let fresh = self.state.mods.is_empty() && self.state.profiles.len() == 1;
         let mut report = Report { mods: 0, profiles: 0, skipped: Vec::new() };
         let mut imported: HashMap<String, Option<String>> = HashMap::new();
         for (pid, profile) in profiles {
@@ -213,6 +214,11 @@ impl Core {
                     p.mods.push(Entry { id: id.clone(), on: false });
                 }
             }
+        }
+        // Don't leave the untouched starter profile beside the imported ones.
+        if fresh && report.profiles > 0 {
+            self.state.profiles.remove(0);
+            self.state.active = 0;
         }
         self.save()?;
         Ok(report)

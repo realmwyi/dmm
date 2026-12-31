@@ -27,7 +27,7 @@ pub fn resolve_game_dir(chosen: &Path) -> Option<PathBuf> {
     let below = ["", "Deadlock", "common/Deadlock", "steamapps/common/Deadlock"];
     below
         .iter()
-        .map(|b| chosen.join(b))
+        .map(|b| if b.is_empty() { chosen.to_path_buf() } else { chosen.join(b) })
         .chain(chosen.ancestors().skip(1).take(3).map(Path::to_path_buf))
         .find(|d| is_game_dir(d))
 }

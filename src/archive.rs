@@ -94,12 +94,17 @@ pub fn extract(src: &Path, dest: &Path, want: Want) -> Result<Vec<Extracted>> {
         seven(src, &mut sink, want)?;
     } else if magic.starts_with(b"Rar!") {
         rar(src, &mut sink, want)?;
-    } else if want.matches(&name) {
+    } else if want.matches(&name) || (want == Want::GameInfo && name.to_ascii_lowercase().ends_with(".gi")) {
+        // A config picked directly may be renamed, such as "lowspec.gi".
         // A bare .vpk or gameinfo.gi.
         let mut f = File::open(src).map_err(util::io("open", src))?;
         sink.write(&name, &mut f)?;
     } else {
-        return Err(format!("{name} isn't a .vpk, .zip, .7z or .rar file"));
+        let wanted = match want {
+            Want::Vpk => ".vpk",
+            Want::GameInfo => ".gi",
+        };
+        return Err(format!("{name} isn't a {wanted}, .zip, .7z or .rar file"));
     }
     if sink.out.is_empty() {
         let kind = match want {

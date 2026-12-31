@@ -95,6 +95,8 @@ pub struct Item {
     pub name: String,
     pub author: String,
     pub category: String,
+    /// Top-level category, such as "Skins".
+    pub root: String,
     pub downloads: u64,
     pub likes: u64,
     pub thumb: Option<String>,
@@ -105,7 +107,7 @@ fn thumb(v: &Value) -> Option<String> {
     let img = v.pointer("/_aPreviewMedia/_aImages/0")?;
     let base = text(img, "_sBaseUrl");
     let file = ["_sFile100", "_sFile220", "_sFile"].iter().map(|k| text(img, k)).find(|f| !f.is_empty())?;
-    base.starts_with("https://").then(|| format!("{base}/{file}"))
+    (base.starts_with("https://") || base.starts_with("http://127.0.0.1")).then(|| format!("{base}/{file}"))
 }
 
 fn item(v: &Value) -> Option<Item> {
@@ -121,6 +123,7 @@ fn item(v: &Value) -> Option<Item> {
         name: text(v, "_sName").to_string(),
         author: v.pointer("/_aSubmitter/_sName").and_then(Value::as_str).unwrap_or("").to_string(),
         category: category.to_string(),
+        root: ["/_aRootCategory/_sName", "/_aSuperCategory/_sName", "/_aCategory/_sName"].iter().find_map(|p| v.pointer(p).and_then(Value::as_str)).unwrap_or("").to_string(),
         downloads: num(v, "_nDownloadCount"),
         likes: num(v, "_nLikeCount"),
         thumb: thumb(v),
