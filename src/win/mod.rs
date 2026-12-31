@@ -271,6 +271,8 @@ unsafe fn child_edit(parent: HWND, font: HFONT, hint: &str) -> HWND {
 }
 
 pub fn run() {
+    let mut marks = vec![("main", sys::since_launch_ms())];
+    let mut mark = |name: &'static str| marks.push((name, sys::since_launch_ms()));
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = wide("dmm-main");
@@ -299,12 +301,14 @@ pub fn run() {
             lpszClassName: class.as_ptr(),
         };
         RegisterClassW(&wc);
+        mark("setup");
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (w, h) = ((860.0 * scale) as i32, (600.0 * scale) as i32);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("DMM").as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, w, h, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() {
             return;
         }
+        mark("window");
         // Dark title bar.
         let on = 1i32;
         DwmSetWindowAttribute(hwnd, 20, (&on as *const i32).cast(), 4);
@@ -317,6 +321,7 @@ pub fn run() {
                 return;
             }
         };
+        mark("state");
         let canvas = Canvas::new(scale);
         let search = child_edit(hwnd, canvas.font(gfx::Font::Normal), "Search");
         let input = child_edit(hwnd, canvas.font(gfx::Font::Normal), "");
@@ -358,10 +363,14 @@ pub fn run() {
         }
         APP.with(|a| *a.borrow_mut() = Some(app));
         DragAcceptFiles(hwnd, 1);
+        mark("controls");
         ShowWindow(hwnd, SW_SHOWDEFAULT);
+        mark("shown");
         UpdateWindow(hwnd);
         if let Ok(path) = std::env::var("DMM_TIMING") {
-            let _ = std::fs::write(&path, format!("first_paint_ms={:.1}\n", sys::since_launch_ms()));
+            let painted = sys::since_launch_ms();
+            let steps: Vec<String> = marks.iter().map(|m| format!("{}={:.1}", m.0, m.1)).collect();
+            let _ = std::fs::write(&path, format!("first_paint_ms={painted:.1}\nsteps={}\n", steps.join(" ")));
             SetTimer(hwnd, TIMER_MEASURE, 2000, None);
         }
         // Everything slower happens after the window is on screen.

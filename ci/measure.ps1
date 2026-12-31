@@ -40,9 +40,11 @@ function Click($h, $x, $y) {
 
 # Startup: process creation to first paint, reported by the app itself.
 $paints = @()
+$steps = @()
 foreach ($i in 1..8) {
   $env:DMM_TIMING = "$root\timing.txt"
   Start-Process $Exe -Wait
+  $steps += (Get-Content "$root\timing.txt" | Select-String "steps=").ToString()
   $paints += [double]((Get-Content "$root\timing.txt" | Select-String "first_paint_ms").ToString().Split("=")[1])
 }
 Remove-Item Env:DMM_TIMING
@@ -58,6 +60,7 @@ $report = @()
 $report += "exe size: {0:N2} MB" -f ((Get-Item $Exe).Length / 1MB)
 $report += "first paint ms (first run, then warm): " + ($paints -join ", ")
 $report += "median first paint ms: " + ($paints | Sort-Object)[4]
+$report += $steps
 $report += Memory $p "library"
 Shot $h "1-mods"
 Click $h 94 19;  Shot $h "2-heroes"
