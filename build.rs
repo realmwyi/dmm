@@ -8,6 +8,8 @@ fn main() {
         return;
     }
     embed_resource::compile("assets/dmm.rc", embed_resource::NONE).manifest_required().unwrap();
+    // The RAR library uses it but doesn't ask for it.
+    println!("cargo:rustc-link-lib=advapi32");
     if cfg!(windows) {
         return;
     }
