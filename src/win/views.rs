@@ -512,7 +512,10 @@ impl App {
         }
         let mut about = summary;
         if !text.is_empty() {
-            let cut: String = text.chars().take(3000).collect();
+            let mut cut: String = text.chars().take(600).collect();
+            if cut.len() < text.len() {
+                cut.push('…');
+            }
             about = if about.is_empty() { cut } else { format!("{about}\n\n{cut}") };
         }
         if !about.is_empty() {

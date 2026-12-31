@@ -248,7 +248,8 @@ pub fn plain(html: &str) -> String {
     }
     out.push_str(&rest.replace(['\r', '\n'], " "));
     let out = out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
-    let mut lines: Vec<&str> = out.lines().map(str::trim).collect();
+    // Empty list items leave a bare bullet behind.
+    let mut lines: Vec<&str> = out.lines().map(str::trim).filter(|l| *l != "•").collect();
     lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
     lines.join("\n").trim().to_string()
 }
