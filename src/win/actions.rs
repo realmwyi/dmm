@@ -14,7 +14,7 @@ fn download(data: &Path, url: &str, name: &str, md5: &str, report: &Reporter) ->
     let dir = data.join("downloads").join(dmm::core::unique_id());
     std::fs::create_dir_all(&dir).map_err(|_| "Couldn't create the download folder")?;
     let path = dir.join(dmm::util::safe_name(name));
-    let result = (|| {
+    let attempt = || {
         let mut file = std::fs::File::create(&path).map_err(|_| "Couldn't save the download")?;
         let mut shown = 0;
         net::fetch(url, &mut file, MAX_DOWNLOAD, &mut |done, total| {
@@ -30,7 +30,9 @@ fn download(data: &Path, url: &str, name: &str, md5: &str, report: &Reporter) ->
             return Err("The download was corrupted; try again".to_string());
         }
         Ok(())
-    })();
+    };
+    // GameBanana picks a mirror each time, so a second try often gets a better one.
+    let result = attempt().or_else(|_| attempt());
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
