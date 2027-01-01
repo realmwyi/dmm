@@ -1,0 +1,72 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+  # New security problems turn up in old code, so look every Monday.
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  # Fails on any dependency with a known vulnerability, which blocks a release.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0
+      - run: test -x ~/.cargo/bin/cargo-audit || cargo install --locked cargo-audit --version 0.23.0
+      - run: cargo audit
+  windows:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # A separate folder, so the crashable build can't be mistaken for the real one.
+      - run: cargo test --release --features crash-test --target-dir target/crash
+      - run: cargo build --release --features crash-test --target-dir target/crash
+      - run: cargo build --release
+      - run: ./ci/measure.ps1
+        shell: pwsh
+      - run: ./ci/crash.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmm
+          path: target/release/dmm.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measurements
+          path: shots/
+  # Publishes the tested .exe when main has a version without a release.
+  release:
+    needs: [windows, audit]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dmm
+          path: out
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            exit 0
+          fi
+          awk -v v="## $version" '$0 == v {on=1; next} /^## / {on=0} on' CHANGES.md > notes.md
+          test -s notes.md || { echo "CHANGES.md has nothing about $version"; exit 1; }
+          gh release create "v$version" out/dmm.exe --target "$GITHUB_SHA" --title "DMM $version" --notes-file notes.md
+          # Only the newest stays, so nobody downloads an old one.
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -vxF "v$version" | while read -r old; do
+            gh release delete "$old" --yes --cleanup-tag
+          done
