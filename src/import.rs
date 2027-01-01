@@ -287,9 +287,11 @@ impl Core {
         let staged = stage_files(&self.data, name, &files)?;
         let hero = ["heroOverride", "detectedHero", "hero"].iter().filter_map(|k| m.get(*k).and_then(Value::as_str)).find_map(heroes::normalize);
         let skin = hero.filter(|_| m.get("category").and_then(Value::as_str).is_none_or(|c| c.eq_ignore_ascii_case("Skins")));
+        let about = crate::gamebanana::blurb(m.get("description").and_then(Value::as_str).unwrap_or(""));
         let id = self.add(staged, Some(name.to_string()), skin.map(str::to_string), source_of(remote, m), false)?;
         if let Some(m) = self.state.mods.get_mut(&id) {
             m.from = remote.to_string();
+            m.about = about;
         }
         Ok(id)
     }

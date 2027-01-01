@@ -88,6 +88,17 @@ pub fn open(target: impl AsRef<std::ffi::OsStr>) -> bool {
     r as usize > 32
 }
 
+/// Starts a game through Steam: by its link, or directly if that isn't set up.
+pub fn launch(app: u32) -> bool {
+    if open(format!("steam://rungameid/{app}")) {
+        return true;
+    }
+    steam_roots().iter().map(|r| r.join("steam.exe")).filter(|p| p.is_file()).any(|exe| {
+        let r = unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&exe).as_ptr(), wide(format!("-applaunch {app}")).as_ptr(), null(), 1) };
+        r as usize > 32
+    })
+}
+
 pub fn set_clipboard(hwnd: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     let w = wide(text);

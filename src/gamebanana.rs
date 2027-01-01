@@ -60,6 +60,67 @@ pub fn files_url(api: &str, kind: &str, id: u64) -> String {
     format!("{api}/{kind}/{id}/DownloadPage")
 }
 
+pub fn updates_url(api: &str, kind: &str, id: u64) -> String {
+    format!("{api}/{kind}/{id}/Updates?_nPage=1&_nPerpage=5")
+}
+
+/// The only servers the app ever talks to.
+pub fn trusted(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    host == "gamebanana.com" || (host.ends_with(".gamebanana.com") && !host.contains(['@', ':', '\\']))
+}
+
+/// The first lines of a description, as plain text.
+pub fn blurb(html: &str) -> String {
+    plain(html).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+}
+
+const DAY: u64 = 86_400;
+/// Mods untouched this long may not fit the current game.
+const OLD: u64 = 90 * DAY;
+
+pub fn is_old(date: u64, now: u64) -> bool {
+    date > 0 && now.saturating_sub(date) >= OLD
+}
+
+/// "3 months", for "Updated 3 months ago".
+pub fn age(date: u64, now: u64) -> String {
+    let days = now.saturating_sub(date) / DAY;
+    let (n, unit) = match days {
+        0 => return "less than a day".into(),
+        1..=59 => (days, "day"),
+        60..=729 => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+pub struct Note {
+    pub title: String,
+    pub text: String,
+}
+
+/// What the author wrote about each update since `since`, newest first.
+pub fn parse_notes(v: &Value, since: u64) -> Vec<Note> {
+    let list = v.get("_aRecords").and_then(Value::as_array).into_iter().flatten();
+    list.filter(|r| num(r, "_tsDateAdded") > since)
+        .map(|r| {
+            let mut title = text(r, "_sName").to_string();
+            let version = text(r, "_sVersion").trim_start_matches('#');
+            if !version.is_empty() {
+                title.push_str(&format!(" ({version})"));
+            }
+            let mut lines: Vec<String> = r.get("_aChangeLog").and_then(Value::as_array).into_iter().flatten().map(|c| plain(text(c, "text"))).filter(|t| !t.is_empty()).map(|t| format!("• {t}")).collect();
+            let body = plain(text(r, "_sText"));
+            if !body.is_empty() {
+                lines.push(body);
+            }
+            Note { title, text: lines.join("\n") }
+        })
+        .collect()
+}
+
 pub fn posts_url(api: &str, kind: &str, id: u64, page: u32) -> String {
     format!("{api}/{kind}/{id}/Posts?_nPage={page}&_nPerpage=15")
 }
@@ -101,6 +162,10 @@ pub struct Item {
     pub likes: u64,
     pub thumb: Option<String>,
     pub mature: bool,
+    /// When it was last updated, or added if never.
+    pub updated: u64,
+    /// The author says not to use it any more.
+    pub obsolete: bool,
 }
 
 fn thumb(v: &Value) -> Option<String> {
@@ -127,6 +192,8 @@ fn item(v: &Value) -> Option<Item> {
         downloads: num(v, "_nDownloadCount"),
         likes: num(v, "_nLikeCount"),
         thumb: thumb(v),
+        updated: num(v, "_tsDateUpdated").max(num(v, "_tsDateAdded")),
+        obsolete: v.get("_bIsObsolete").and_then(Value::as_bool).unwrap_or(false),
         mature: v.get("_bHasContentRatings").and_then(Value::as_bool).unwrap_or(false),
     })
 }
@@ -166,6 +233,8 @@ pub struct File {
     pub date: u64,
     pub url: String,
     pub md5: String,
+    /// GameBanana's virus scan found something.
+    pub flagged: bool,
 }
 
 fn files(v: &Value) -> Vec<File> {
@@ -187,9 +256,10 @@ fn files(v: &Value) -> Vec<File> {
                 date: num(f, "_tsDateAdded"),
                 url: text(f, "_sDownloadUrl").to_string(),
                 md5: text(f, "_sMd5Checksum").to_ascii_lowercase(),
+                flagged: !matches!(text(f, "_sAvResult"), "" | "clean"),
             })
         })
-        .filter(|f| f.url.starts_with("https://") || f.url.starts_with("http://127.0.0.1"))
+        .filter(|f| trusted(&f.url) || f.url.starts_with("http://127.0.0.1"))
         .collect()
 }
 

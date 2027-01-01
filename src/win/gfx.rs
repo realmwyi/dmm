@@ -25,16 +25,49 @@ impl R {
     }
 }
 
-pub const BG: u32 = 0x131417;
-pub const PANEL: u32 = 0x1b1d21;
-pub const RAISED: u32 = 0x26292f;
-pub const HOVER: u32 = 0x2f333a;
-pub const LINE: u32 = 0x2a2d33;
-pub const TEXT: u32 = 0xe4e5e8;
-pub const DIM: u32 = 0x8b9099;
-pub const ACCENT: u32 = 0x4fa88b;
-pub const WARN: u32 = 0xe0a84e;
-pub const BAD: u32 = 0xd9645c;
+pub struct Theme {
+    pub name: &'static str,
+    pub dark: bool,
+    pub bg: u32,
+    pub panel: u32,
+    pub raised: u32,
+    pub hover: u32,
+    pub line: u32,
+    pub text: u32,
+    pub dim: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub on_accent: u32,
+    pub warn: u32,
+    pub warn_bg: u32,
+    pub bad: u32,
+    /// A switch that is off, a scrollbar, an unpicked radio button.
+    pub off: u32,
+    /// The outline of menus and dialogs.
+    pub edge: u32,
+}
+
+const DARK: Theme = Theme { name: "Dark", dark: true, bg: 0x131417, panel: 0x1b1d21, raised: 0x26292f, hover: 0x2f333a, line: 0x2a2d33, text: 0xe4e5e8, dim: 0x8b9099, accent: 0x4fa88b, accent_hover: 0x5fbc9d, on_accent: 0x0c1a15, warn: 0xe0a84e, warn_bg: 0x3a3020, bad: 0xd9645c, off: 0x454a53, edge: 0x444955 };
+
+pub static THEMES: [Theme; 5] = [
+    DARK,
+    Theme { name: "Midnight", bg: 0x0e1320, panel: 0x151c2d, raised: 0x1f2940, hover: 0x283450, line: 0x222d45, text: 0xe1e7f5, dim: 0x8592b0, accent: 0x6ea0f5, accent_hover: 0x86b1ff, on_accent: 0x0a1428, off: 0x3c4968, edge: 0x3d4b6e, ..DARK },
+    Theme { name: "Ember", bg: 0x171210, panel: 0x211a17, raised: 0x2f2520, hover: 0x3a2e28, line: 0x342924, text: 0xf0e6df, dim: 0xa39186, accent: 0xe08a4f, accent_hover: 0xf09c62, on_accent: 0x211005, warn: 0xe6c15a, off: 0x54453c, edge: 0x58473d, ..DARK },
+    Theme { name: "Violet", bg: 0x151219, panel: 0x1e1a25, raised: 0x2b2536, hover: 0x362f44, line: 0x2f283b, text: 0xe9e4f0, dim: 0x9890a6, accent: 0xb08ae6, accent_hover: 0xc19ef5, on_accent: 0x170c26, off: 0x4b4259, edge: 0x504660, ..DARK },
+    Theme { name: "Light", dark: false, bg: 0xf7f7f8, panel: 0xececef, raised: 0xdfe0e4, hover: 0xd2d4d9, line: 0xd6d7db, text: 0x1d1f23, dim: 0x62666e, accent: 0x2c8468, accent_hover: 0x24705a, on_accent: 0xffffff, warn: 0x94600a, warn_bg: 0xf5e6c8, bad: 0xb83a32, off: 0xa9adb5, edge: 0xb4b7be },
+];
+
+static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The colours in use.
+pub fn th() -> &'static Theme {
+    &THEMES[CURRENT.load(std::sync::atomic::Ordering::Relaxed)]
+}
+
+pub fn set_theme(name: &str) {
+    let i = THEMES.iter().position(|t| t.name == name).unwrap_or(0);
+    CURRENT.store(i, std::sync::atomic::Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Font {
@@ -68,6 +101,19 @@ pub struct Canvas {
 
 fn font(px: i32, weight: i32) -> HFONT {
     unsafe { CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide("Segoe UI").as_ptr()) }
+}
+
+fn blend(p: &mut u32, color: u32, cover: f32) {
+    if cover >= 1.0 {
+        *p = color;
+    } else if cover > 0.0 {
+        let mix = |s: u32| {
+            let a = (*p >> s & 0xff) as f32;
+            let b = (color >> s & 0xff) as f32;
+            ((a + (b - a) * cover) as u32) << s
+        };
+        *p = mix(16) | mix(8) | mix(0);
+    }
 }
 
 impl Canvas {
@@ -171,17 +217,28 @@ impl Canvas {
                 let dx = (r.x as f32 + rad - fx).max(fx - ((r.x + r.w) as f32 - rad)).max(0.0);
                 let dy = (r.y as f32 + rad - fy).max(fy - ((r.y + r.h) as f32 - rad)).max(0.0);
                 let cover = if dx > 0.0 && dy > 0.0 { (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) } else { 1.0 };
-                let i = (y * w + x) as usize;
-                if cover >= 1.0 {
-                    p[i] = color;
-                } else if cover > 0.0 {
-                    let mix = |s: u32| {
-                        let a = (p[i] >> s & 0xff) as f32;
-                        let b = (color >> s & 0xff) as f32;
-                        ((a + (b - a) * cover) as u32) << s
-                    };
-                    p[i] = mix(16) | mix(8) | mix(0);
-                }
+                blend(&mut p[(y * w + x) as usize], color, cover);
+            }
+        }
+    }
+
+    /// A cog wheel `size` across, centred on (cx, cy).
+    pub fn cog(&mut self, cx: i32, cy: i32, size: i32, color: u32) {
+        let half = size as f32 / 2.0;
+        let (x0, y0, x1, y1) = self.bounds(R::new(cx - size / 2 - 1, cy - size / 2 - 1, size + 2, size + 2));
+        let w = self.w;
+        let p = self.pixels();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let inside = (0..16).filter(|i| {
+                    let fx = x as f32 - cx as f32 + (i % 4) as f32 / 4.0 + 0.125;
+                    let fy = y as f32 - cy as f32 + (i / 4) as f32 / 4.0 + 0.125;
+                    let far = (fx * fx + fy * fy).sqrt() / half;
+                    // Eight teeth.
+                    let tooth = (fy.atan2(fx) * 8.0).cos() > -0.1;
+                    far > 0.36 && far < if tooth { 1.0 } else { 0.74 }
+                });
+                blend(&mut p[(y * w + x) as usize], color, inside.count() as f32 / 16.0);
             }
         }
     }

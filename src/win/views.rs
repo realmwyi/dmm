@@ -1,6 +1,7 @@
 //! Drawing each screen. Every clickable thing is registered as it is drawn.
 use super::gfx::*;
-use super::{act, window_text, Act, App, Tab};
+use super::downloads::Phase;
+use super::{act, sys, window_text, Act, App, Tab};
 use dmm::gamebanana as gb;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -39,39 +40,42 @@ impl App {
     fn button(&mut self, r: R, label: &str, primary: bool, f: Act) {
         let hover = self.hover(r);
         let bg = match (primary, hover) {
-            (true, false) => ACCENT,
-            (true, true) => 0x5fbc9d,
-            (false, false) => RAISED,
-            (false, true) => HOVER,
+            (true, false) => th().accent,
+            (true, true) => th().accent_hover,
+            (false, false) => th().raised,
+            (false, true) => th().hover,
         };
         let rad = self.p(4);
         self.canvas.round(r, rad, bg);
-        self.canvas.text(r, label, if primary { Font::Bold } else { Font::Normal }, if primary { 0x0c1a15 } else { TEXT }, Align::Center);
+        self.canvas.text(r, label, if primary { Font::Bold } else { Font::Normal }, if primary { th().on_accent } else { th().text }, Align::Center);
         self.hit(r, f);
     }
 
     /// A button with a small down arrow.
     fn dropdown(&mut self, r: R, label: &str, f: Act) {
-        let bg = if self.hover(r) { HOVER } else { RAISED };
+        let bg = if self.hover(r) { th().hover } else { th().raised };
         let rad = self.p(4);
         self.canvas.round(r, rad, bg);
-        self.canvas.text(R::new(r.x + self.p(9), r.y, r.w - self.p(26), r.h), label, Font::Normal, TEXT, Align::Left);
-        let (cx, cy) = (r.x + r.w - self.p(11), r.y + r.h / 2 - self.p(1));
+        self.canvas.text(R::new(r.x + self.p(9), r.y, r.w - self.p(26), r.h), label, Font::Normal, th().text, Align::Left);
+        self.arrow(r.x + r.w - self.p(11), r.y + r.h / 2 - self.p(1), th().dim);
+        self.hit(r, f);
+    }
+
+    fn arrow(&mut self, cx: i32, cy: i32, color: u32) {
         for i in 0..self.p(4) {
             let half = self.p(4) - i;
-            self.canvas.fill(R::new(cx - half, cy + i, half * 2, 1), DIM);
+            self.canvas.fill(R::new(cx - half, cy + i, half * 2, 1), color);
         }
-        self.hit(r, f);
     }
 
     fn dots(&mut self, r: R, view: R, f: Act) {
         if self.hover(r) {
             let rad = self.p(4);
-            self.canvas.round(r, rad, RAISED);
+            self.canvas.round(r, rad, th().raised);
         }
         let d = self.p(3);
         for i in -1..=1 {
-            self.canvas.round(R::new(r.x + r.w / 2 + i * self.p(5) - d / 2, r.y + r.h / 2 - d / 2, d, d), d, DIM);
+            self.canvas.round(R::new(r.x + r.w / 2 + i * self.p(5) - d / 2, r.y + r.h / 2 - d / 2, d, d), d, th().dim);
         }
         self.hit_in(r, view, f);
     }
@@ -79,18 +83,18 @@ impl App {
     fn switch(&mut self, x: i32, cy: i32, on: bool, view: R, f: Act) {
         let (w, h) = (self.p(28), self.p(15));
         let r = R::new(x, cy - h / 2, w, h);
-        self.canvas.round(r, h, if on { ACCENT } else { 0x3a3e46 });
+        self.canvas.round(r, h, if on { th().accent } else { th().off });
         let k = h - self.p(4);
         let kx = if on { r.x + w - k - self.p(2) } else { r.x + self.p(2) };
-        self.canvas.round(R::new(kx, r.y + self.p(2), k, k), k, if on { 0xffffff } else { 0xa9adb5 });
+        self.canvas.round(R::new(kx, r.y + self.p(2), k, k), k, if on { 0xffffff } else { th().bg });
         self.hit_in(R::new(x - self.p(4), r.y - self.p(5), w + self.p(8), h + self.p(10)), view, f);
     }
 
     fn radio(&mut self, x: i32, cy: i32, on: bool) {
         let d = self.p(13);
-        self.canvas.round(R::new(x, cy - d / 2, d, d), d, if on { ACCENT } else { 0x454a53 });
+        self.canvas.round(R::new(x, cy - d / 2, d, d), d, if on { th().accent } else { th().off });
         let i = self.p(if on { 5 } else { 9 });
-        self.canvas.round(R::new(x + (d - i) / 2, cy - i / 2, i, i), i, if on { 0xffffff } else { BG });
+        self.canvas.round(R::new(x + (d - i) / 2, cy - i / 2, i, i), i, if on { 0xffffff } else { th().bg });
     }
 
     fn place_edit(&mut self, edit: HWND, field: Option<R>) {
@@ -102,7 +106,7 @@ impl App {
                 return;
             };
             let rad = self.p(4);
-            self.canvas.round(r, rad, RAISED);
+            self.canvas.round(r, rad, th().raised);
             let h = self.p(18);
             let want = RECT { left: r.x + self.p(8), top: r.y + (r.h - h) / 2, right: r.x + r.w - self.p(8), bottom: r.y + (r.h - h) / 2 + h };
             let mut now: RECT = std::mem::zeroed();
@@ -118,7 +122,7 @@ impl App {
 
     fn empty(&mut self, view: R, text: &str, button: Option<(&str, Act)>) {
         let y = view.y + view.h / 2 - self.p(30);
-        self.canvas.text(R::new(view.x, y, view.w, self.p(20)), text, Font::Normal, DIM, Align::Center);
+        self.canvas.text(R::new(view.x, y, view.w, self.p(20)), text, Font::Normal, th().dim, Align::Center);
         if let Some((label, f)) = button {
             let w = self.text_width(label).max(self.p(90));
             self.button(R::new(view.x + (view.w - w) / 2, y + self.p(28), w, self.p(26)), label, false, f);
@@ -135,7 +139,7 @@ impl App {
         if self.max_scroll > 0 {
             let h = (view.h as i64 * view.h as i64 / content as i64).max(self.p(20) as i64) as i32;
             let y = view.y + ((view.h - h) as i64 * self.scroll as i64 / self.max_scroll as i64) as i32;
-            self.canvas.fill(R::new(view.x + view.w - self.p(4), y, self.p(3), h), 0x4a4f59);
+            self.canvas.fill(R::new(view.x + view.w - self.p(4), y, self.p(3), h), th().off);
         }
     }
 
@@ -144,20 +148,22 @@ impl App {
         self.rows.clear();
         let (w, h) = (self.canvas.w, self.canvas.h);
         self.canvas.unclip();
-        self.canvas.fill(R::new(0, 0, w, h), BG);
+        self.canvas.fill(R::new(0, 0, w, h), th().bg);
 
         // Top bar: tabs, profile, settings, play.
         let top = self.p(TOP);
-        self.canvas.fill(R::new(0, 0, w, top), PANEL);
-        self.canvas.fill(R::new(0, top - 1, w, 1), LINE);
+        self.canvas.fill(R::new(0, 0, w, top), th().panel);
+        self.canvas.fill(R::new(0, top - 1, w, 1), th().line);
         let mut x = self.p(6);
-        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Performance")] {
+        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Performance"), (Tab::Downloads, "Downloads")] {
+            let count = if tab == Tab::Downloads { self.active_downloads() } else { 0 };
+            let label = &if count > 0 { format!("{label} ({count})") } else { label.to_string() };
             let tw = self.text_width(label) + self.p(4);
             let r = R::new(x, 0, tw, top - 1);
             let on = self.tab == tab;
-            self.canvas.text(r, label, if on { Font::Bold } else { Font::Normal }, if on || self.hover(r) { TEXT } else { DIM }, Align::Center);
+            self.canvas.text(r, label, if on { Font::Bold } else { Font::Normal }, if on || self.hover(r) { th().text } else { th().dim }, Align::Center);
             if on {
-                self.canvas.fill(R::new(x + self.p(8), top - self.p(3), tw - self.p(16), self.p(2)), ACCENT);
+                self.canvas.fill(R::new(x + self.p(8), top - self.p(3), tw - self.p(16), self.p(2)), th().accent);
             }
             self.hit(r, act(move |a| {
                 a.browse.configs = false;
@@ -169,10 +175,11 @@ impl App {
         let play = R::new(w - self.p(76), by, self.p(68), bh);
         self.button(play, "Play", true, act(|a| a.play()));
         let more = R::new(play.x - self.p(34), by, self.p(28), bh);
-        let all = R::new(0, 0, w, h);
-        self.dots(more, all, act(|a| a.settings_menu()));
+        let lit = self.tab == Tab::Settings || self.hover(more);
+        self.canvas.cog(more.x + more.w / 2, more.y + more.h / 2, self.canvas.px(16), if lit { th().text } else { th().dim });
+        self.hit(more, act(|a| a.open_tab(Tab::Settings)));
         let name = self.core.profile().name.clone();
-        let pw = (self.canvas.width(&name, Font::Normal) + self.p(36)).clamp(self.p(90), self.p(200));
+        let pw = (self.canvas.width(&name, Font::Normal) + self.p(36)).clamp(self.p(90), self.p(200)).min(more.x - x - self.p(10));
         self.dropdown(R::new(more.x - pw - self.p(6), by, pw, bh), &name, act(|a| a.profile_menu()));
 
         let status_h = self.p(STATUS);
@@ -188,20 +195,28 @@ impl App {
                 self.paint_perf(body);
                 None
             }
+            Tab::Downloads => {
+                self.paint_downloads(body);
+                None
+            }
+            Tab::Settings => {
+                self.paint_settings(body);
+                None
+            }
         };
         self.canvas.unclip();
 
         // Status line.
         let sr = R::new(0, h - status_h, w, status_h);
-        self.canvas.fill(sr, PANEL);
-        self.canvas.fill(R::new(0, sr.y, w, 1), LINE);
+        self.canvas.fill(sr, th().panel);
+        self.canvas.fill(R::new(0, sr.y, w, 1), th().line);
         let text = R::new(self.p(10), sr.y, w - self.p(20), status_h);
         match self.working() {
-            Some(s) => self.canvas.text(text, s, Font::Small, ACCENT, Align::Left),
-            None => self.canvas.text(text, &self.status, Font::Small, DIM, Align::Left),
+            Some(s) => self.canvas.text(text, &s, Font::Small, th().accent, Align::Left),
+            None => self.canvas.text(text, &self.status, Font::Small, th().dim, Align::Left),
         }
         if self.survey.running {
-            self.canvas.text(text, "Deadlock is running: changes paused", Font::Small, WARN, Align::Right);
+            self.canvas.text(text, "Deadlock is running: changes paused", Font::Small, th().warn, Align::Right);
         }
 
         let search = self.search;
@@ -247,9 +262,9 @@ impl App {
         if self.survey.foreign > 0 {
             let n = R::new(pad, view.y, body.w - pad * 2, self.p(28));
             let rad = self.p(4);
-            self.canvas.round(n, rad, 0x3a3020);
+            self.canvas.round(n, rad, th().warn_bg);
             let label = format!("Other mod files in the game folder: {}", self.survey.foreign);
-            self.canvas.text(R::new(n.x + pad, n.y, n.w, n.h), &label, Font::Normal, WARN, Align::Left);
+            self.canvas.text(R::new(n.x + pad, n.y, n.w, n.h), &label, Font::Normal, th().warn, Align::Left);
             let bw = self.text_width("Add to library");
             self.button(R::new(n.x + n.w - bw - self.p(3), n.y + self.p(3), bw, self.p(22)), "Add to library", false, act(|a| a.take_over()));
             view.y += self.p(32);
@@ -269,7 +284,9 @@ impl App {
             .filter(|(_, e)| self.core.state.mods.get(&e.id).is_some_and(|m| m.name.to_lowercase().contains(&filter) || m.hero.as_ref().is_some_and(|h| h.to_lowercase().contains(&filter))))
             .map(|(i, e)| (i, e.id.clone(), e.on))
             .collect();
-        let row = self.p(ROW);
+        let detailed = self.core.state.settings.detailed;
+        let row = self.p(if detailed { 46 } else { ROW });
+        let paks = self.core.pak_numbers();
         self.canvas.clip(view);
         for (n, (pos, id, on)) in list.iter().enumerate() {
             let r = R::new(view.x, view.y + n as i32 * row - self.scroll, view.w, row);
@@ -278,9 +295,13 @@ impl App {
             }
             let Some(m) = self.core.state.mods.get(id) else { continue };
             let (name, hero) = (m.name.clone(), m.hero.clone());
+            let second = detailed.then(|| match m.about.trim() {
+                "" => m.units.iter().filter(|u| u.on).map(|u| u.label.as_str()).collect::<Vec<_>>().join(", "),
+                about => about.to_string(),
+            });
             self.rows.push((r, id.clone(), *pos));
             if self.hover(r) || self.drag.as_ref().is_some_and(|d| &d.id == id && d.moving) {
-                self.canvas.fill(r, PANEL);
+                self.canvas.fill(r, th().panel);
             }
             let cy = r.y + row / 2;
             let (i, on) = (id.clone(), *on);
@@ -290,45 +311,60 @@ impl App {
             }));
 
             let mut end = r.x + r.w - pad;
-            let dots = R::new(end - self.p(26), r.y + self.p(3), self.p(26), row - self.p(6));
+            let (bh, by) = (self.p(ROW - 6), cy - self.p(ROW - 6) / 2);
+            let dots = R::new(end - self.p(26), by, self.p(26), bh);
             let i = id.clone();
             self.dots(dots, view, act(move |a| a.row_menu(&i)));
             end = dots.x - self.p(8);
+            // The file it is in the game folder: pak03_dir.vpk.
+            let pw = self.p(50);
+            if let Some(n) = paks.get(id) {
+                let label = format!("pak{:02}{}", n[0], if n.len() > 1 { format!(" +{}", n.len() - 1) } else { String::new() });
+                self.canvas.text(R::new(end - pw, r.y, pw, row), &label, Font::Small, th().dim, Align::Right);
+            }
+            end -= pw + self.p(10);
             if self.updates.contains_key(id) && !self.pending.contains(id) {
                 let bw = self.text_width("Update");
-                let b = R::new(end - bw, r.y + self.p(3), bw, row - self.p(6));
+                let b = R::new(end - bw, by, bw, bh);
                 let rad = self.p(4);
-                self.canvas.round(b, rad, ACCENT);
-                self.canvas.text(b, "Update", Font::Bold, 0x0c1a15, Align::Center);
+                self.canvas.round(b, rad, th().accent);
+                self.canvas.text(b, "Update", Font::Bold, th().on_accent, Align::Center);
                 let i = id.clone();
                 self.hit_in(b, view, act(move |a| a.update_mod(&i)));
                 end = b.x - self.p(10);
             }
             if let Some(h) = &hero {
                 let hw = self.p(100);
-                self.canvas.text(R::new(end - hw, r.y, hw, row), h, Font::Small, DIM, Align::Right);
+                self.canvas.text(R::new(end - hw, r.y, hw, row), h, Font::Small, th().dim, Align::Right);
                 end -= hw + self.p(10);
             }
             if self.survey.missing.contains(id) {
                 let cw = self.text_width("Files missing");
                 let c = R::new(end - cw, r.y, cw, row);
-                self.canvas.text(c, "Files missing", Font::Small, BAD, Align::Center);
+                self.canvas.text(c, "Files missing", Font::Small, th().bad, Align::Center);
                 self.hit_in(c, view, act(|a| a.alert("This mod's files are gone from the app folder. Delete it and add it again.")));
                 end = c.x - self.p(6);
             } else if let Some(others) = self.survey.conflicts.get(id) {
                 let cw = self.text_width("Conflict");
                 let c = R::new(end - cw, r.y, cw, row);
-                self.canvas.text(c, "Conflict", Font::Small, WARN, Align::Center);
+                self.canvas.text(c, "Conflict", Font::Small, th().warn, Align::Center);
                 let text = format!("Changes the same files as {}. The higher one wins.", others.join(", "));
                 self.hit_in(c, view, act(move |a| a.alert(&text)));
                 end = c.x - self.p(6);
             }
             let nx = r.x + pad + self.p(42);
-            self.canvas.text(R::new(nx, r.y, end - nx, row), &name, Font::Normal, if on { TEXT } else { DIM }, Align::Left);
+            let color = if on { th().text } else { th().dim };
+            match second {
+                Some(s) => {
+                    self.canvas.text(R::new(nx, r.y + self.p(5), end - nx, self.p(19)), &name, Font::Bold, color, Align::Left);
+                    self.canvas.text(R::new(nx, r.y + self.p(23), end - nx, self.p(17)), &s, Font::Small, th().dim, Align::Left);
+                }
+                None => self.canvas.text(R::new(nx, r.y, end - nx, row), &name, Font::Normal, color, Align::Left),
+            }
         }
         if self.drag.as_ref().is_some_and(|d| d.moving) && filter.is_empty() {
             if let Some((_, y)) = self.drop_target() {
-                self.canvas.fill(R::new(view.x + pad, y - 1, view.w - pad * 2, self.p(2)), ACCENT);
+                self.canvas.fill(R::new(view.x + pad, y - 1, view.w - pad * 2, self.p(2)), th().accent);
             }
         }
         self.scrollbar(view, list.len() as i32 * row);
@@ -354,7 +390,7 @@ impl App {
         for (hero, mut skins) in heroes {
             skins.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
             let none_on = skins.iter().all(|s| !s.2);
-            self.canvas.text(R::new(pad, y, label_w, chip_h), &hero, Font::Bold, TEXT, Align::Left);
+            self.canvas.text(R::new(pad, y, label_w, chip_h), &hero, Font::Bold, th().text, Align::Left);
             let mut x = pad + label_w;
             let active: Vec<String> = skins.iter().filter(|s| s.2).map(|s| s.0.clone()).collect();
             let default = (String::new(), "Default".to_string(), none_on);
@@ -367,8 +403,8 @@ impl App {
                 let r = R::new(x, y, cw, chip_h);
                 let rad = self.p(4);
                 let hover = self.hover(r);
-                self.canvas.round(r, rad, if on { ACCENT } else if hover { HOVER } else { RAISED });
-                self.canvas.text(R::new(r.x + self.p(8), r.y, r.w - self.p(16), r.h), &name, Font::Normal, if on { 0x0c1a15 } else { TEXT }, Align::Center);
+                self.canvas.round(r, rad, if on { th().accent } else if hover { th().hover } else { th().raised });
+                self.canvas.text(R::new(r.x + self.p(8), r.y, r.w - self.p(16), r.h), &name, Font::Normal, if on { th().on_accent } else { th().text }, Align::Center);
                 let active = active.clone();
                 self.hit_in(r, view, act(move |a| {
                     let (id, active) = (id.clone(), active.clone());
@@ -383,7 +419,7 @@ impl App {
                 x += cw + gap;
             }
             y += chip_h + gap;
-            self.canvas.fill(R::new(pad, y, view.w - pad * 2, 1), LINE);
+            self.canvas.fill(R::new(pad, y, view.w - pad * 2, 1), th().line);
             y += gap;
         }
         let content = y + self.scroll - view.y;
@@ -434,7 +470,7 @@ impl App {
             }
             let item = self.browse.items[n].clone();
             if self.hover(r) {
-                self.canvas.fill(r, PANEL);
+                self.canvas.fill(r, th().panel);
             }
             let open = item.clone();
             self.hit_in(r, view, act(move |a| a.open_detail(open.clone())));
@@ -442,31 +478,27 @@ impl App {
             match item.thumb.as_ref().and_then(|u| self.thumbs.get(u)).and_then(Option::as_ref) {
                 Some(img) => self.canvas.image(t.x, t.y, img),
                 None => {
-                    self.canvas.fill(t, RAISED);
+                    self.canvas.fill(t, th().raised);
                     if item.mature {
-                        self.canvas.text(t, "18+", Font::Small, DIM, Align::Center);
+                        self.canvas.text(t, "18+", Font::Small, th().dim, Align::Center);
                     }
                 }
             }
-            let bw = self.p(84);
+            let bw = self.p(92);
             let b = R::new(r.x + r.w - pad - bw, r.y + (row - bh) / 2, bw, bh);
             if !configs && self.installed(&item.kind, item.id) {
-                self.canvas.text(b, "Installed", Font::Small, ACCENT, Align::Center);
+                self.canvas.text(b, "Installed", Font::Small, th().accent, Align::Center);
             } else if self.pending.contains(&format!("{}/{}", item.kind, item.id)) {
-                self.canvas.text(b, "Installing", Font::Small, DIM, Align::Center);
+                self.canvas.text(b, "Installing", Font::Small, th().dim, Align::Center);
                 // A double-click shouldn't also open the mod's page.
                 self.hit_in(b, view, act(|_| {}));
             } else {
                 let (kind, id) = (item.kind.clone(), item.id);
-                let hover = self.hover(b);
-                let rad = self.p(4);
-                self.canvas.round(b, rad, if hover { HOVER } else { RAISED });
-                self.canvas.text(b, if configs { "Add config" } else { "Install" }, Font::Normal, TEXT, Align::Center);
-                self.hit_in(b, view, act(move |a| a.install(kind.clone(), id)));
+                self.install_button(b, view, kind, id, configs, false);
             }
             let tx = t.x + t.w + self.p(10);
             let tw = b.x - tx - pad;
-            self.canvas.text(R::new(tx, r.y + self.p(7), tw, self.p(20)), &item.name, Font::Bold, TEXT, Align::Left);
+            self.canvas.text(R::new(tx, r.y + self.p(7), tw, self.p(20)), &item.name, Font::Bold, th().text, Align::Left);
             let mut info = vec![item.author.clone(), item.category.clone()];
             if item.downloads > 0 {
                 info.push(format!("{} downloads", item.downloads));
@@ -474,7 +506,12 @@ impl App {
                 info.push(format!("{} likes", item.likes));
             }
             info.retain(|s| !s.is_empty());
-            self.canvas.text(R::new(tx, r.y + self.p(27), tw, self.p(18)), &info.join(" · "), Font::Small, DIM, Align::Left);
+            let info = info.join(" · ");
+            let line = R::new(tx, r.y + self.p(27), tw, self.p(18));
+            self.canvas.text(line, &info, Font::Small, th().dim, Align::Left);
+            let iw = self.canvas.width(&info, Font::Small) + self.p(12);
+            let (when, old) = age_label(&item);
+            self.canvas.text(R::new(line.x + iw, line.y, line.w - iw, line.h), &when, Font::Small, if old { th().warn } else { th().dim }, Align::Left);
         }
         let mut content = self.browse.items.len() as i32 * row;
         if self.browse.more {
@@ -482,8 +519,8 @@ impl App {
             let w = self.text_width(label).max(self.p(100));
             let b = R::new(view.x + (view.w - w) / 2, view.y + content - self.scroll + self.p(8), w, bh);
             let rad = self.p(4);
-            self.canvas.round(b, rad, RAISED);
-            self.canvas.text(b, label, Font::Normal, TEXT, Align::Center);
+            self.canvas.round(b, rad, th().raised);
+            self.canvas.text(b, label, Font::Normal, th().text, Align::Center);
             if !self.browse.loading {
                 self.hit_in(b, view, act(|a| a.load_page()));
             }
@@ -491,6 +528,29 @@ impl App {
         }
         self.scrollbar(view, content);
         Some(search)
+    }
+
+    /// "Install", with an arrow for the other ways to do it.
+    fn install_button(&mut self, r: R, view: R, kind: String, id: u64, config: bool, primary: bool) {
+        let rad = self.p(4);
+        let arrow = if config { 0 } else { self.p(24) };
+        let (main, side) = (R::new(r.x, r.y, r.w - arrow, r.h), R::new(r.x + r.w - arrow, r.y, arrow, r.h));
+        let (bg, lit, ink) = if primary { (th().accent, th().accent_hover, th().on_accent) } else { (th().raised, th().hover, th().text) };
+        self.canvas.round(r, rad, bg);
+        for part in [main, side] {
+            if part.w > 0 && self.hover(part) {
+                self.canvas.round(part, rad, lit);
+            }
+        }
+        self.canvas.text(main, if config { "Add config" } else { "Install" }, if primary { Font::Bold } else { Font::Normal }, ink, Align::Center);
+        let k = kind.clone();
+        let on = dmm::model::Place { profile: None, on: true };
+        self.hit_in(main, view, act(move |a| a.install(k.clone(), id, on.clone())));
+        if arrow > 0 {
+            self.canvas.fill(R::new(side.x, side.y + self.p(5), 1, side.h - self.p(10)), th().off);
+            self.arrow(side.x + side.w / 2, side.y + side.h / 2 - self.p(1), ink);
+            self.hit_in(side, view, act(move |a| a.install_menu(kind.clone(), id)));
+        }
     }
 
     fn paint_detail(&mut self, body: R) {
@@ -510,34 +570,36 @@ impl App {
         let configs = self.browse.configs;
         let iw = self.p(100);
         if !configs && self.installed(&item.kind, item.id) {
-            self.canvas.text(R::new(x, by, iw, bh), "Installed", Font::Normal, ACCENT, Align::Center);
+            self.canvas.text(R::new(x, by, iw, bh), "Installed", Font::Normal, th().accent, Align::Center);
         } else if self.pending.contains(&format!("{}/{}", item.kind, item.id)) {
-            self.canvas.text(R::new(x, by, iw, bh), "Installing", Font::Normal, DIM, Align::Center);
+            self.canvas.text(R::new(x, by, iw, bh), "Installing", Font::Normal, th().dim, Align::Center);
         } else {
             let (kind, id) = (item.kind.clone(), item.id);
-            self.button(R::new(x, by, iw, bh), if configs { "Add config" } else { "Install" }, true, act(move |a| a.install(kind.clone(), id)));
+            self.install_button(R::new(x, by, iw, bh), body, kind, id, configs, true);
         }
         x += iw + gap;
         let ow = self.text_width("Open on GameBanana");
         let url = gb::page_url(&item.kind, item.id);
         self.button(R::new(x, by, ow, bh), "Open on GameBanana", false, act(move |_| {
-            super::sys::open(&url);
+            sys::open(&url);
         }));
 
         let view = R::new(body.x, body.y + bar, body.w, body.h - bar);
         self.canvas.clip(view);
         let (tx, tw) = (self.p(12), view.w - self.p(24));
         let mut y = view.y + self.p(4) - self.scroll;
-        y += self.canvas.paragraph(R::new(tx, y, tw, 0), &item.name, Font::Bold, TEXT) + self.p(2);
+        y += self.canvas.paragraph(R::new(tx, y, tw, 0), &item.name, Font::Bold, th().text) + self.p(2);
         let mut info = format!("{} · {} likes", item.author, item.likes);
         if item.downloads > 0 {
             info.push_str(&format!(" · {} downloads", item.downloads));
         }
-        y += self.canvas.paragraph(R::new(tx, y, tw, 0), &info, Font::Small, DIM) + self.p(8);
+        y += self.canvas.paragraph(R::new(tx, y, tw, 0), &info, Font::Small, th().dim) + self.p(2);
+        let (when, old) = age_label(&item);
+        y += self.canvas.paragraph(R::new(tx, y, tw, 0), &when, Font::Small, if old { th().warn } else { th().dim }) + self.p(8);
         if let Some(e) = error {
-            y += self.canvas.paragraph(R::new(tx, y, tw, 0), &e, Font::Normal, BAD);
+            y += self.canvas.paragraph(R::new(tx, y, tw, 0), &e, Font::Normal, th().bad);
         } else if !loaded {
-            y += self.canvas.paragraph(R::new(tx, y, tw, 0), "Loading", Font::Normal, DIM);
+            y += self.canvas.paragraph(R::new(tx, y, tw, 0), "Loading", Font::Normal, th().dim);
         }
         let mut about = summary;
         if !text.is_empty() {
@@ -548,23 +610,126 @@ impl App {
             about = if about.is_empty() { cut } else { format!("{about}\n\n{cut}") };
         }
         if !about.is_empty() {
-            y += self.canvas.paragraph(R::new(tx, y, tw, 0), &about, Font::Normal, TEXT) + self.p(12);
+            y += self.canvas.paragraph(R::new(tx, y, tw, 0), &about, Font::Normal, th().text) + self.p(12);
         }
         match posts {
             Some(posts) if !posts.is_empty() => {
-                self.canvas.fill(R::new(tx, y, tw, 1), LINE);
+                self.canvas.fill(R::new(tx, y, tw, 1), th().line);
                 y += self.p(8);
-                y += self.canvas.paragraph(R::new(tx, y, tw, 0), "Comments", Font::Bold, TEXT) + self.p(6);
+                y += self.canvas.paragraph(R::new(tx, y, tw, 0), "Comments", Font::Bold, th().text) + self.p(6);
                 for (who, said) in posts {
-                    y += self.canvas.paragraph(R::new(tx, y, tw, 0), &who, Font::Small, ACCENT) + self.p(1);
+                    y += self.canvas.paragraph(R::new(tx, y, tw, 0), &who, Font::Small, th().accent) + self.p(1);
                     let said: String = said.chars().take(1200).collect();
-                    y += self.canvas.paragraph(R::new(tx, y, tw, 0), &said, Font::Normal, TEXT) + self.p(10);
+                    y += self.canvas.paragraph(R::new(tx, y, tw, 0), &said, Font::Normal, th().text) + self.p(10);
                 }
             }
             _ => {}
         }
         let content = y + self.scroll - view.y + self.p(8);
         self.scrollbar(view, content);
+    }
+
+    fn paint_downloads(&mut self, view: R) {
+        if self.downloads.is_empty() {
+            return self.empty(view, "No downloads yet", Some(("Browse mods", act(|a| a.open_tab(Tab::Browse)))));
+        }
+        self.canvas.clip(view);
+        let (pad, row, bh) = (self.p(8), self.p(46), self.p(24));
+        let over = self.downloads.iter().any(|d| !d.active());
+        // Newest first.
+        for n in (0..self.downloads.len()).rev() {
+            let d = &self.downloads[n];
+            let r = R::new(view.x, view.y + (self.downloads.len() - 1 - n) as i32 * row - self.scroll, view.w, row);
+            if r.y + r.h < view.y || r.y > view.y + view.h {
+                continue;
+            }
+            let (name, active, paused, can_pause) = (d.name.clone(), d.active(), d.paused(), d.can_pause());
+            let (done, total) = (d.done, d.total);
+            let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
+            let size = format!("{} of {} MB", mb(done), mb(total));
+            let (line, color) = match &d.phase {
+                _ if d.held() => ("Waiting for Deadlock to close".to_string(), th().warn),
+                _ if paused => (format!("Paused, {size}"), th().warn),
+                Phase::Waiting => ("Waiting".to_string(), th().dim),
+                Phase::Running if d.speed > 0 => (format!("{size}, {} MB/s", mb(d.speed)), th().dim),
+                Phase::Running => (size, th().dim),
+                Phase::Unpacking => ("Unpacking".to_string(), th().dim),
+                Phase::Done => (format!("Done, {} MB", mb(total)), th().accent),
+                Phase::Failed(e) => (e.clone(), if e == super::downloads::CANCELLED { th().dim } else { th().bad }),
+            };
+            let mut end = r.x + r.w - pad;
+            if active {
+                let w = self.text_width("Cancel");
+                end -= w;
+                let b = R::new(end, r.y + (row - bh) / 2, w, bh);
+                self.button(b, "Cancel", false, act(move |a| a.cancel_download(n)));
+                if can_pause {
+                    let w = self.text_width("Resume");
+                    end -= w + self.p(6);
+                    let b = R::new(end, b.y, w, bh);
+                    self.button(b, if paused { "Resume" } else { "Pause" }, false, act(move |a| a.pause_download(n)));
+                }
+            }
+            let (x, w) = (pad + self.p(4), end - pad - self.p(16));
+            self.canvas.text(R::new(x, r.y + self.p(4), w / 2, self.p(20)), &name, Font::Normal, th().text, Align::Left);
+            self.canvas.text(R::new(x + w / 2, r.y + self.p(4), w - w / 2, self.p(20)), &line, Font::Small, color, Align::Right);
+            if active {
+                let bar = R::new(x, r.y + self.p(30), w, self.p(4));
+                self.canvas.round(bar, self.canvas.px(2), th().raised);
+                let filled = (w as u64 * done.min(total) / total.max(1)) as i32;
+                if filled > 0 {
+                    self.canvas.round(R::new(filled.min(w) - filled + x, bar.y, filled, bar.h), self.canvas.px(2), if paused { th().warn } else { th().accent });
+                }
+            }
+        }
+        let mut content = self.downloads.len() as i32 * row;
+        if over {
+            let w = self.text_width("Clear finished");
+            let b = R::new(view.x + view.w - pad - w, view.y + content - self.scroll + self.p(6), w, bh);
+            self.button(b, "Clear finished", false, act(|a| a.downloads.retain(|d| d.active())));
+            content += bh + self.p(12);
+        }
+        self.scrollbar(view, content);
+    }
+
+    fn paint_settings(&mut self, view: R) {
+        let s = self.core.state.settings.clone();
+        let game = self.core.state.game.as_ref().map_or("Not found".to_string(), |g| g.display().to_string());
+        let data = self.core.data.display().to_string();
+        // (label, value or dropdown, button)
+        let mut rows: Vec<(&str, String, bool, Option<&str>, Act)> = vec![
+            ("Theme", th().name.to_string(), true, None, act(|a| a.theme_menu())),
+            ("Mod list", if s.detailed { "Detailed" } else { "Compact" }.to_string(), true, None, act(|a| a.view_menu())),
+            ("Speed limit", super::actions::limit_label(s.limit_kb), true, None, act(|a| a.limit_menu())),
+            ("Game folder", game, false, Some("Change"), act(|a| a.choose_game())),
+            ("App folder", data, false, Some("Open"), act(|a| {
+                sys::open(&a.core.data);
+            })),
+        ];
+        if !self.dmm_dirs.is_empty() {
+            rows.push(("Import", "Deadlock Mod Manager".into(), false, Some("Import"), act(|a| a.import_dmm())));
+        }
+        rows.push(("Version", env!("CARGO_PKG_VERSION").to_string(), false, None, act(|_| {})));
+        let (row, label_w, bh) = (self.p(36), self.p(110), self.p(26));
+        let x = self.p(16);
+        for (n, (label, value, drop, button, f)) in rows.into_iter().enumerate() {
+            let y = view.y + self.p(8) + n as i32 * row;
+            self.canvas.text(R::new(x, y, label_w, bh), label, Font::Normal, th().dim, Align::Left);
+            let vx = x + label_w;
+            if drop {
+                self.dropdown(R::new(vx, y, self.p(130), bh), &value, f);
+                continue;
+            }
+            let mut end = view.w - x;
+            if let Some(b) = button {
+                let w = self.text_width(b).max(self.p(70));
+                end -= w;
+                self.button(R::new(end, y, w, bh), b, false, f);
+                end -= self.p(10);
+            }
+            self.canvas.text(R::new(vx, y, end - vx, bh), &value, Font::Normal, th().text, Align::Left);
+        }
+        self.scrollbar(view, 0);
     }
 
     fn paint_perf(&mut self, body: R) {
@@ -601,7 +766,7 @@ impl App {
         for (n, c) in configs.iter().enumerate() {
             let r = R::new(view.x, view.y + n as i32 * row - self.scroll, view.w, row);
             if self.hover(r) {
-                self.canvas.fill(r, PANEL);
+                self.canvas.fill(r, th().panel);
             }
             let on = self.core.state.config_on.as_deref() == Some(&c.id);
             let outdated = self.survey.outdated.contains(&c.id);
@@ -623,7 +788,7 @@ impl App {
             let dw = self.text_width("Delete");
             let d = R::new(r.x + r.w - pad - dw, r.y + self.p(3), dw, row - self.p(6));
             let hover = self.hover(d);
-            self.canvas.text(d, "Delete", Font::Small, if hover { BAD } else { DIM }, Align::Center);
+            self.canvas.text(d, "Delete", Font::Small, if hover { th().bad } else { th().dim }, Align::Center);
             let (id, name) = (c.id.clone(), c.name.clone());
             self.hit_in(d, view, act(move |a| {
                 let id = id.clone();
@@ -635,11 +800,11 @@ impl App {
             let mut end = d.x - self.p(8);
             if outdated {
                 let ow = self.text_width("Outdated");
-                self.canvas.text(R::new(end - ow, r.y, ow, row), "Outdated", Font::Small, WARN, Align::Center);
+                self.canvas.text(R::new(end - ow, r.y, ow, row), "Outdated", Font::Small, th().warn, Align::Center);
                 end -= ow + self.p(8);
             }
             let nx = r.x + pad + self.p(26);
-            self.canvas.text(R::new(nx, r.y, end - nx, row), &c.name, Font::Normal, TEXT, Align::Left);
+            self.canvas.text(R::new(nx, r.y, end - nx, row), &c.name, Font::Normal, th().text, Align::Left);
         }
         self.scrollbar(view, configs.len() as i32 * row);
     }
@@ -667,8 +832,8 @@ impl App {
         let (r, per) = self.menu_layout(m);
         let items = m.items.clone();
         let rad = self.p(6);
-        self.canvas.round(R::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), rad, 0x444955);
-        self.canvas.round(r, rad, PANEL);
+        self.canvas.round(R::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), rad, th().edge);
+        self.canvas.round(r, rad, th().panel);
         // Swallow clicks on the menu's own padding.
         self.hit(r, act(|_| {}));
         let row = self.p(24);
@@ -676,13 +841,13 @@ impl App {
         for (i, (label, checked, f)) in items.into_iter().enumerate() {
             let ir = R::new(r.x + (i / per) as i32 * cw, r.y + self.p(4) + (i % per) as i32 * row, cw, row);
             if ir.has(self.mouse.0, self.mouse.1) {
-                self.canvas.fill(R::new(ir.x + self.p(3), ir.y, ir.w - self.p(6), ir.h), HOVER);
+                self.canvas.fill(R::new(ir.x + self.p(3), ir.y, ir.w - self.p(6), ir.h), th().hover);
             }
             if checked {
                 let d = self.p(6);
-                self.canvas.round(R::new(ir.x + self.p(10), ir.y + (row - d) / 2, d, d), d, ACCENT);
+                self.canvas.round(R::new(ir.x + self.p(10), ir.y + (row - d) / 2, d, d), d, th().accent);
             }
-            self.canvas.text(R::new(ir.x + self.p(22), ir.y, ir.w - self.p(28), row), &label, Font::Normal, TEXT, Align::Left);
+            self.canvas.text(R::new(ir.x + self.p(22), ir.y, ir.w - self.p(28), row), &label, Font::Normal, th().text, Align::Left);
             self.hit(ir, f);
         }
     }
@@ -698,14 +863,14 @@ impl App {
         self.rows.clear();
         let w = self.p(380).min(self.canvas.w - self.p(32));
         let inner = w - self.p(28);
-        let measured = self.canvas.paragraph(R::new(0, -100_000, inner, 0), &text, Font::Normal, TEXT);
+        let measured = self.canvas.paragraph(R::new(0, -100_000, inner, 0), &text, Font::Normal, th().text);
         let extra = if has_input { self.p(36) } else { 0 };
         let h = measured + extra + self.p(68);
         let r = R::new((self.canvas.w - w) / 2, (self.canvas.h - h) / 2, w, h);
         let rad = self.p(8);
-        self.canvas.round(R::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), rad, 0x444955);
-        self.canvas.round(r, rad, PANEL);
-        self.canvas.paragraph(R::new(r.x + self.p(14), r.y + self.p(14), inner, 0), &text, Font::Normal, TEXT);
+        self.canvas.round(R::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2), rad, th().edge);
+        self.canvas.round(r, rad, th().panel);
+        self.canvas.paragraph(R::new(r.x + self.p(14), r.y + self.p(14), inner, 0), &text, Font::Normal, th().text);
         let field = has_input.then(|| R::new(r.x + self.p(14), r.y + self.p(20) + measured, inner, self.p(28)));
         let shown = unsafe { IsWindowVisible(input) != 0 };
         self.place_edit(input, field);
@@ -720,4 +885,18 @@ impl App {
             x -= self.p(8);
         }
     }
+}
+
+/// "Updated 5 months ago", and whether that is worth a warning.
+fn age_label(item: &gb::Item) -> (String, bool) {
+    let now = dmm::util::now();
+    if item.obsolete {
+        return ("Marked obsolete by its author".into(), true);
+    }
+    if item.updated == 0 {
+        return Default::default();
+    }
+    let old = gb::is_old(item.updated, now);
+    let age = gb::age(item.updated, now);
+    (if old { format!("Updated {age} ago, may be outdated") } else { format!("Updated {age} ago") }, old)
 }

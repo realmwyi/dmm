@@ -1,5 +1,6 @@
 //! The window, its state and the message loop.
 mod actions;
+mod downloads;
 mod gfx;
 mod img;
 mod net;
@@ -47,6 +48,8 @@ pub enum Tab {
     Heroes,
     Browse,
     Perf,
+    Downloads,
+    Settings,
 }
 
 pub struct Menu {
@@ -121,6 +124,10 @@ pub struct App {
     /// When the change being made started.
     changing: Option<std::time::Instant>,
     closing: bool,
+    /// Closing was confirmed although downloads are running.
+    quit: bool,
+    pub downloads: Vec<downloads::Download>,
+    next_download: u32,
     /// Mods being installed or updated, so a second click does nothing.
     pub pending: HashSet<String>,
     pub search: HWND,
@@ -258,9 +265,9 @@ impl App {
     }
 
     /// The line to show while the player waits for something.
-    pub fn working(&self) -> Option<&str> {
+    pub fn working(&self) -> Option<String> {
         let slow = self.changing.is_some_and(|t| t.elapsed().as_millis() >= 250);
-        self.busy.as_deref().or(slow.then_some("Applying changes"))
+        self.busy.clone().or_else(|| self.download_line()).or(slow.then(|| "Applying changes".to_string()))
     }
 
     fn reporter(&self) -> Reporter {
@@ -326,6 +333,15 @@ pub fn window_text(h: HWND) -> String {
     sys::from_wide(&buf)
 }
 
+/// Puts the theme and the speed limit to use.
+pub fn apply_settings(hwnd: HWND, s: &dmm::model::Settings) {
+    gfx::set_theme(&s.theme);
+    net::LIMIT.store(s.limit_kb, std::sync::atomic::Ordering::Relaxed);
+    // Title bar in the theme's shade: DWMWA_USE_IMMERSIVE_DARK_MODE.
+    let dark = gfx::th().dark as i32;
+    unsafe { DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4) };
+}
+
 fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("DMM_DATA") {
         return d.into();
@@ -381,9 +397,7 @@ pub fn run() {
             return;
         }
         mark("window");
-        // Dark title bar.
         let on = 1i32;
-        DwmSetWindowAttribute(hwnd, 20, (&on as *const i32).cast(), 4);
         // No opening animation: DWMWA_TRANSITIONS_FORCEDISABLED.
         DwmSetWindowAttribute(hwnd, 3, (&on as *const i32).cast(), 4);
 
@@ -396,6 +410,7 @@ pub fn run() {
             }
         };
         mark("state");
+        apply_settings(hwnd, &core.state.settings);
         let canvas = Canvas::new(scale);
         let search = child_edit(hwnd, canvas.font(gfx::Font::Normal), "Search");
         let input = child_edit(hwnd, canvas.font(gfx::Font::Normal), "");
@@ -421,6 +436,9 @@ pub fn run() {
             changes: VecDeque::new(),
             changing: None,
             closing: false,
+            quit: false,
+            downloads: Vec::new(),
+            next_download: 0,
             pending: HashSet::new(),
             search,
             input,
@@ -616,10 +634,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetTextColor(dc, gfx::colorref(gfx::TEXT));
-            SetBkColor(dc, gfx::colorref(gfx::RAISED));
-            static BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            return *BRUSH.get_or_init(|| CreateSolidBrush(gfx::colorref(gfx::RAISED)) as usize) as LRESULT;
+            let t = gfx::th();
+            SetTextColor(dc, gfx::colorref(t.text));
+            SetBkColor(dc, gfx::colorref(t.raised));
+            // The stock brush takes its colour from the device.
+            SetDCBrushColor(dc, gfx::colorref(t.raised));
+            return GetStockObject(DC_BRUSH) as LRESULT;
         }
         WM_DROPFILES => {
             let drop = wp as HDROP;
@@ -643,6 +663,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             None
         }
+        WM_CLOSE if with(|a| {
+            let ask = a.active_downloads() > 0 && !a.quit;
+            if ask {
+                a.confirm("Downloads are still running. Stop them and close?", "Close", |a| {
+                    a.quit = true;
+                    unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0) };
+                });
+            }
+            ask
+        }) == Some(true) => Some(()),
         // Finish a change before closing.
         WM_CLOSE if with(|a| {
             a.closing = a.changing.is_some();
@@ -652,6 +682,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp {
                 TIMER_WATCH => {
                     with(|a| {
+                        // A finished download may be waiting for the game to close.
+                        if a.downloads.iter().any(|d| d.held()) {
+                            a.pump();
+                        }
                         if a.changing.is_none() && (a.core.game_running() != a.survey.running || a.gameinfo_stamp() != a.stamp) {
                             a.watch_game();
                         }

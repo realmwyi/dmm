@@ -348,8 +348,7 @@ impl Core {
             gb,
             dir: "1".into(),
             units: staged.units.clone(),
-            previous: None,
-            from: String::new(),
+            ..Default::default()
         };
         self.state.mods.insert(id.to_string(), m);
         for p in &mut self.state.profiles {
@@ -360,6 +359,68 @@ impl Core {
             self.set_on(id, true)?;
         }
         Ok(())
+    }
+
+    /// Adds a mod to one profile, on or off; the others list it turned off.
+    pub fn install(&mut self, staged: Staged, name: Option<String>, hero: Option<String>, gb: Option<Source>, about: &str, place: &Place) -> Result<String> {
+        let mut made = None;
+        let result = self.attempt(|c| {
+            let id = c.add(staged, name, hero, gb, false)?;
+            made = Some(id.clone());
+            if let Some(m) = c.state.mods.get_mut(&id) {
+                m.about = about.trim().chars().take(200).collect();
+            }
+            // Profiles can change while a download runs, so go by name too.
+            let named = place.profile.as_ref().and_then(|(i, name)| {
+                let all = &c.state.profiles;
+                if all.get(*i).is_some_and(|p| &p.name == name) { Some(*i) } else { all.iter().position(|p| &p.name == name) }
+            });
+            match named {
+                _ if !place.on => c.save()?,
+                Some(i) if i != c.state.active => {
+                    c.choose(i, &id, true);
+                    c.save()?;
+                }
+                _ => c.set_on(&id, true)?,
+            }
+            Ok(id)
+        });
+        if let (Err(_), Some(id)) = (&result, made) {
+            let _ = fs::remove_dir_all(self.data.join("store").join(id));
+        }
+        result
+    }
+
+    /// Turns a mod on or off in a profile, with one skin per hero.
+    fn choose(&mut self, profile: usize, id: &str, on: bool) {
+        let hero = self.state.mods.get(id).and_then(|m| m.hero.clone());
+        let same: HashSet<String> = match &hero {
+            Some(h) if on => self.state.mods.iter().filter(|(k, m)| k.as_str() != id && m.hero.as_ref() == Some(h)).map(|(k, _)| k.clone()).collect(),
+            _ => HashSet::new(),
+        };
+        let p = &mut self.state.profiles[profile];
+        if !on {
+            // Turned off on purpose, so "Turn back on" leaves it off.
+            p.resting.retain(|r| r != id);
+        }
+        for e in &mut p.mods {
+            if e.id == id {
+                e.on = on;
+            } else if same.contains(&e.id) {
+                e.on = false;
+            }
+        }
+    }
+
+    /// The pak numbers each mod has in the game folder.
+    pub fn pak_numbers(&self) -> HashMap<String, Vec<u32>> {
+        let mut out: HashMap<String, Vec<u32>> = HashMap::new();
+        for d in self.state.deployed.iter().filter(|d| d.name.ends_with("_dir.vpk")) {
+            if let (Some(id), Some(n)) = (d.src.split('/').next(), pak_number(&d.name)) {
+                out.entry(id.to_string()).or_default().push(n);
+            }
+        }
+        out
     }
 
     /// Swaps in a newer version and keeps the old one for rollback.
@@ -424,25 +485,8 @@ impl Core {
         if on && self.missing(id) {
             return Err("This mod's files are missing; delete it and add it again".into());
         }
-        let hero = self.state.mods.get(id).and_then(|m| m.hero.clone());
-        let same: HashSet<String> = match &hero {
-            // One skin per hero.
-            Some(h) if on => self.state.mods.iter().filter(|(k, m)| k.as_str() != id && m.hero.as_ref() == Some(h)).map(|(k, _)| k.clone()).collect(),
-            _ => HashSet::new(),
-        };
         self.attempt(|c| {
-            let p = c.profile_mut();
-            if !on {
-                // Turned off on purpose, so "Turn back on" leaves it off.
-                p.resting.retain(|r| r != id);
-            }
-            for e in &mut p.mods {
-                if e.id == id {
-                    e.on = on;
-                } else if same.contains(&e.id) {
-                    e.on = false;
-                }
-            }
+            c.choose(c.state.active, id, on);
             c.apply()
         })
     }

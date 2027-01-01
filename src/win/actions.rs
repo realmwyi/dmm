@@ -1,59 +1,17 @@
 //! What the buttons do.
-use super::{act, img, net, sys, window_text, Act, App, Detail, Menu, Reporter, Tab};
+use super::downloads::{Got, CANCELLED};
+use super::{act, img, net, sys, window_text, Act, App, Detail, Menu, Tab};
 use dmm::core::{stage, Core, Staged};
 use dmm::gamebanana as gb;
-use dmm::model::Source;
+use dmm::model::{Place, Settings, Source};
 use dmm::{heroes, import, share, steam};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
 
-const MAX_DOWNLOAD: u64 = 4 << 30;
-
-/// Downloads a mod file, checks it and returns it ready to add.
-fn download(data: &Path, url: &str, name: &str, md5: &str, report: &Reporter) -> Result<PathBuf, String> {
-    let dir = data.join("downloads").join(dmm::core::unique_id());
-    std::fs::create_dir_all(&dir).map_err(|_| "Couldn't create the download folder")?;
-    let path = dir.join(dmm::util::safe_name(name));
-    let attempt = || {
-        let mut file = std::fs::File::create(&path).map_err(|_| "Couldn't save the download")?;
-        let mut shown = 0;
-        net::fetch(url, &mut file, MAX_DOWNLOAD, &mut |done, total| {
-            let mb = done >> 20;
-            if mb != shown {
-                shown = mb;
-                let of = if total > 0 { format!(" of {}", total >> 20) } else { String::new() };
-                report.status(format!("Downloading {mb}{of} MB"));
-            }
-        })?;
-        drop(file);
-        if !md5.is_empty() && dmm::util::file_md5(&path)? != md5 {
-            return Err("The download was corrupted; try again".to_string());
-        }
-        Ok(())
-    };
-    // GameBanana picks a mirror each time, so a second try often gets a better one.
-    let result = attempt().or_else(|_| attempt());
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
-    }
-    Ok(path)
-}
-
 fn source(kind: &str, id: u64, f: &gb::File) -> Source {
     Source { kind: kind.into(), id, file_id: f.id, file_name: f.name.clone(), file_date: f.date }
-}
-
-/// Downloads and unpacks one GameBanana file.
-fn fetch_mod(data: &Path, f: &gb::File, report: &Reporter) -> Result<Staged, String> {
-    let path = download(data, &f.url, &f.name, &f.md5, report)?;
-    report.status("Unpacking".into());
-    let staged = stage(data, &path);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    staged
 }
 
 /// The hero a store mod is a skin for.
@@ -72,6 +30,25 @@ fn file_label(f: &gb::File) -> String {
 
 fn newest(files: &[gb::File]) -> u64 {
     files.iter().map(|f| f.date).max().unwrap_or(0)
+}
+
+/// What to put under a mod's name.
+fn about(page: &gb::Page) -> String {
+    gb::blurb(if page.summary.trim().is_empty() { &page.body } else { &page.summary })
+}
+
+/// At most eight lines, so an alert stays on screen.
+fn lines(all: &[String]) -> String {
+    let more = if all.len() > 8 { format!("\nand {} more", all.len() - 8) } else { String::new() };
+    format!("{}{more}", all.iter().take(8).cloned().collect::<Vec<_>>().join("\n"))
+}
+
+/// Mods done so far and what went wrong.
+#[derive(Default)]
+struct Tally {
+    left: usize,
+    done: usize,
+    problems: Vec<String>,
 }
 
 impl App {
@@ -152,7 +129,7 @@ impl App {
     }
 
     fn launch(&mut self) {
-        if sys::open(format!("steam://rungameid/{}", steam::APP_ID)) {
+        if sys::launch(steam::APP_ID) {
             self.status = "Starting Deadlock".into();
         } else {
             self.alert("Couldn't start Steam. Is it installed?");
@@ -224,25 +201,31 @@ impl App {
             }
             let data = self.core.data.clone();
             self.task("Unpacking", move |_| stage(&data, &path), |a, staged| match staged {
-                Ok(staged) => a.add_staged(staged, None, None, None, None),
+                Ok(staged) => a.add_staged(staged, None, None, None, String::new(), Place { profile: None, on: true }, None),
                 Err(e) => a.alert(&e),
             });
         }
     }
 
     /// Adds an unpacked mod, turns it on and shows it.
-    fn add_staged(&mut self, staged: Staged, name: Option<String>, hero: Option<String>, source: Option<Source>, pending: Option<String>) {
+    #[allow(clippy::too_many_arguments)]
+    fn add_staged(&mut self, staged: Staged, name: Option<String>, hero: Option<String>, source: Option<Source>, about: String, place: Place, pending: Option<String>) {
         let pick = staged.units.iter().any(|u| !u.on);
+        let to = match (&place.profile, place.on) {
+            (Some((_, p)), _) => format!(" to {p}"),
+            (None, false) => ", turned off".into(),
+            _ => String::new(),
+        };
         let local = source.is_none();
         self.change(
-            move |c| c.add(staged, name, hero, source, true),
+            move |c| c.install(staged, name, hero, source, &about, &place),
             move |a, r| {
                 if let Some(p) = pending {
                     a.pending.remove(&p);
                 }
                 match r {
                     Ok(id) => {
-                        a.status = format!("Installed {}", a.core.state.mods.get(&id).map_or("", |m| &m.name));
+                        a.status = format!("Installed {}{to}", a.core.state.mods.get(&id).map_or("", |m| &m.name));
                         if local {
                             a.open_tab(Tab::Mods);
                         }
@@ -443,63 +426,96 @@ impl App {
             if let Err(e) = a.core.check_closed() {
                 return a.alert(&e);
             }
-            // (kind, id, file id, on, already installed)
-            let list: Vec<(&'static str, u64, u64, bool, Option<String>)> = shared.mods.iter().map(|m| (m.kind(), m.id, m.file_id, m.on != 0, a.core.find_shared(m))).collect();
-            let (name, data, api) = (shared.name.clone(), a.core.data.clone(), a.api.clone());
+            // (kind, id, file id, on)
+            let list: Vec<(&'static str, u64, u64, bool)> = shared.mods.iter().filter(|m| a.core.find_shared(m).is_none()).map(|m| (m.kind(), m.id, m.file_id, m.on != 0)).collect();
+            let have: Vec<(String, bool)> = shared.mods.iter().filter_map(|m| Some((a.core.find_shared(m)?, m.on != 0))).collect();
+            let (name, api) = (shared.name.clone(), a.api.clone());
             a.task(
-                "Downloading profile",
-                move |report| {
+                "Getting file lists",
+                move |_| {
                     list.into_iter()
-                        .map(|(kind, id, file_id, on, have)| {
-                            if let Some(have) = have {
-                                return (on, id, Ok((Some(have), None)));
-                            }
-                            let got = (|| {
+                        .map(|(kind, id, file_id, on)| {
+                            let found = (|| {
                                 let page = gb::parse_page(kind, &net::json(&gb::profile_url(&api, kind, id))?)?;
                                 // An unknown file (0) means the page's first one.
                                 let only = page.files.len() == 1 || file_id == 0;
                                 let file = page.files.iter().find(|f| f.id == file_id).or_else(|| page.files.first().filter(|_| only)).ok_or("that file is no longer available")?.clone();
-                                let staged = fetch_mod(&data, &file, report)?;
-                                Ok::<_, String>((None, Some((staged, page.item, file))))
+                                Ok::<_, String>((page, file))
                             })();
-                            (on, id, got)
+                            (id, on, found)
                         })
                         .collect::<Vec<_>>()
                 },
-                move |a, results| a.change(
+                move |a, found| a.fetch_profile(name, have, found),
+            );
+        });
+    }
+
+    /// Downloads what a shared profile needs, then creates it in one go.
+    fn fetch_profile(&mut self, name: String, have: Vec<(String, bool)>, found: Vec<(u64, bool, Result<(gb::Page, gb::File), String>)>) {
+        type Ready = Vec<(bool, Staged, gb::Page, gb::File)>;
+        struct All {
+            left: usize,
+            ready: Ready,
+            failed: Vec<String>,
+        }
+        let all = Rc::new(std::cell::RefCell::new(All { left: found.len() + 1, ready: Vec::new(), failed: Vec::new() }));
+        let arrived: Rc<dyn Fn(&mut App)> = {
+            let all = all.clone();
+            Rc::new(move |a: &mut App| {
+                let (ready, mut failed) = {
+                    let mut s = all.borrow_mut();
+                    s.left -= 1;
+                    if s.left > 0 {
+                        return;
+                    }
+                    (std::mem::take(&mut s.ready), std::mem::take(&mut s.failed))
+                };
+                let (name, mut mods) = (name.clone(), have.clone());
+                a.change(
                     move |c| {
-                        let mut mods = Vec::new();
-                        let mut failed = Vec::new();
-                        for (on, id, got) in results {
-                            match got {
-                                Ok((Some(have), _)) => mods.push((have, on)),
-                                Ok((None, Some((mut staged, item, file)))) => {
-                                    let hero = skin_of(&item, &staged).map(str::to_string);
-                                    staged.hero = None;
-                                    match c.add(staged, Some(item.name.clone()), hero, Some(source(&item.kind, item.id, &file)), false) {
-                                        Ok(new) => mods.push((new, on)),
-                                        Err(e) => failed.push(format!("{}: {e}", item.name)),
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => failed.push(format!("Mod {id}: {e}")),
+                        for (on, mut staged, page, file) in ready {
+                            let hero = skin_of(&page.item, &staged).map(str::to_string);
+                            staged.hero = None;
+                            let from = source(&page.item.kind, page.item.id, &file);
+                            match c.install(staged, Some(page.item.name.clone()), hero, Some(from), &about(&page), &Place::default()) {
+                                Ok(new) => mods.push((new, on)),
+                                Err(e) => failed.push(format!("{}: {e}", page.item.name)),
                             }
                         }
                         // Mods may have been deleted while the rest downloaded.
                         mods.retain(|(id, _)| c.state.mods.contains_key(id));
                         c.add_shared_profile(&name, &mods).map(|_| failed)
                     },
-                    |a, r| {
-                        a.open_tab(Tab::Mods);
-                        match r {
-                            Ok(failed) if !failed.is_empty() => a.alert(&format!("Some mods couldn't be added:\n{}", failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n"))),
-                            Ok(_) => {}
-                            Err(e) => a.alert(&e),
-                        }
+                    |a, r| match r {
+                        Ok(failed) if !failed.is_empty() => a.alert(&format!("Some mods couldn't be added:\n{}", lines(&failed))),
+                        Ok(_) => a.status = "Profile added".into(),
+                        Err(e) => a.alert(&e),
                     },
-                ),
-            );
-        });
+                );
+            })
+        };
+        for (id, on, r) in found {
+            match r {
+                Ok((page, file)) => {
+                    let (all, arrived, label) = (all.clone(), arrived.clone(), page.item.name.clone());
+                    self.download(&label, file.clone(), false, move |a, got| {
+                        match got {
+                            Ok(Got::Mod(staged)) => all.borrow_mut().ready.push((on, staged, page, file)),
+                            Ok(Got::Config(_)) => {}
+                            Err(e) => all.borrow_mut().failed.push(format!("{}: {e}", page.item.name)),
+                        }
+                        arrived(a);
+                    });
+                }
+                Err(e) => {
+                    all.borrow_mut().failed.push(format!("Mod {id}: {e}"));
+                    arrived(self);
+                }
+            }
+        }
+        // The extra one counted above, for when nothing needs downloading.
+        arrived(self);
     }
 
     // ---- store ----
@@ -681,7 +697,7 @@ impl App {
     }
 
     /// One click: fetch the file list, ask only if there's a choice.
-    pub fn install(&mut self, kind: String, id: u64) {
+    pub fn install(&mut self, kind: String, id: u64, place: Place) {
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
         }
@@ -699,76 +715,89 @@ impl App {
                 match r {
                     Err(e) => a.alert(&e),
                     Ok(page) if page.files.is_empty() => a.alert("This mod has no downloadable files"),
-                    Ok(page) if page.files.len() == 1 => a.install_file(page.item, page.files[0].clone(), configs),
-                    Ok(page) => {
-                        // All of these were on offer, so none is an update.
-                        let seen = newest(&page.files);
-                        let items = page.files.iter().map(|f| {
-                            let (item, mut file) = (page.item.clone(), f.clone());
-                            if !configs {
-                                file.date = seen;
-                            }
-                            (file_label(f), false, act(move |a| a.install_file(item.clone(), file.clone(), configs)))
-                        }).collect();
-                        a.open_menu(items);
+                    Ok(page) if configs && gb::is_old(page.item.updated, dmm::util::now()) => {
+                        let old = gb::age(page.item.updated, dmm::util::now());
+                        a.confirm(&format!("This config was last updated {old} ago and may not fit the current game. Add it?"), "Add", move |a| a.pick_file(page.clone(), configs, place.clone()));
                     }
+                    Ok(page) => a.pick_file(page, configs, place),
                 }
             },
         );
     }
 
-    fn install_file(&mut self, item: gb::Item, file: gb::File, config: bool) {
+    fn pick_file(&mut self, page: gb::Page, config: bool, place: Place) {
+        if page.files.len() == 1 {
+            let file = page.files[0].clone();
+            return self.install_file(page, file, config, place);
+        }
+        // All of these were on offer, so none is an update.
+        let seen = newest(&page.files);
+        let items = page.files.iter().map(|f| {
+            let (page, mut file, place) = (page.clone(), f.clone(), place.clone());
+            if !config {
+                file.date = seen;
+            }
+            (file_label(f), false, act(move |a| a.install_file(page.clone(), file.clone(), config, place.clone())))
+        }).collect();
+        self.open_menu(items);
+    }
+
+    /// Other ways to install than on and in the current profile.
+    pub fn install_menu(&mut self, kind: String, id: u64) {
+        let mut items: Vec<(String, bool, Act)> = Vec::new();
+        let mut add = |label: String, place: Place| {
+            let kind = kind.clone();
+            items.push((label, false, act(move |a| a.install(kind.clone(), id, place.clone()))));
+        };
+        add("Install and turn on".into(), Place { profile: None, on: true });
+        add("Install, keep off".into(), Place { profile: None, on: false });
+        for (i, p) in self.core.state.profiles.iter().enumerate().filter(|(i, _)| *i != self.core.state.active) {
+            add(format!("Turn on in {}", p.name), Place { profile: Some((i, p.name.clone())), on: true });
+        }
+        self.open_menu(items);
+    }
+
+    /// An alert, unless the player cancelled it.
+    fn fail(&mut self, e: &str) {
+        if e != CANCELLED {
+            self.alert(e);
+        }
+    }
+
+    fn install_file(&mut self, page: gb::Page, file: gb::File, config: bool, place: Place) {
+        let item = page.item.clone();
         let key = format!("{}/{}", item.kind, item.id);
         if !self.pending.insert(key.clone()) {
             return;
         }
-        let data = self.core.data.clone();
-        let label = format!("Downloading {}", item.name);
-        if config {
-            self.task(
-                &label,
-                move |report| download(&data, &file.url, &file.name, &file.md5, report).map(|p| (p, file.date)),
-                move |a, r| match r {
-                    Ok((path, date)) => a.change(
-                        move |c| {
-                            let added = c.add_config(&path, &item.name, date);
-                            if let Some(dir) = path.parent() {
-                                let _ = std::fs::remove_dir_all(dir);
-                            }
-                            added
-                        },
-                        move |a, r| {
-                            a.pending.remove(&key);
-                            match r {
-                                Ok(_) => a.status = "Config added".into(),
-                                Err(e) => a.alert(&e),
-                            }
-                        },
-                    ),
-                    Err(e) => {
-                        a.pending.remove(&key);
-                        a.alert(&e);
+        self.download(&item.name.clone(), file.clone(), config, move |a, got| match got {
+            Ok(Got::Mod(mut staged)) => {
+                let hero = skin_of(&item, &staged).map(str::to_string);
+                staged.hero = None;
+                let source = source(&item.kind, item.id, &file);
+                a.add_staged(staged, Some(item.name), hero, Some(source), about(&page), place, Some(key));
+            }
+            Ok(Got::Config(path)) => a.change(
+                move |c| {
+                    let added = c.add_config(&path, &item.name, file.date);
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    added
+                },
+                move |a, r| {
+                    a.pending.remove(&key);
+                    match r {
+                        Ok(_) => a.status = "Config added".into(),
+                        Err(e) => a.alert(&e),
                     }
                 },
-            );
-            return;
-        }
-        self.task(
-            &label,
-            move |report| fetch_mod(&data, &file, report).map(|s| (s, file)),
-            move |a, r| match r {
-                Ok((mut staged, file)) => {
-                    let hero = skin_of(&item, &staged).map(str::to_string);
-                    staged.hero = None;
-                    let source = source(&item.kind, item.id, &file);
-                    a.add_staged(staged, Some(item.name), hero, Some(source), Some(key));
-                }
-                Err(e) => {
-                    a.pending.remove(&key);
-                    a.alert(&e);
-                }
-            },
-        );
+            ),
+            Err(e) => {
+                a.pending.remove(&key);
+                a.fail(&e);
+            }
+        });
     }
 
     pub fn installed(&self, kind: &str, id: u64) -> bool {
@@ -830,12 +859,12 @@ impl App {
     pub fn update_mod(&mut self, id: &str) {
         let Some(files) = self.updates.get(id).cloned() else { return };
         if files.len() == 1 {
-            return self.apply_update(id.to_string(), files[0].clone(), "Updated");
+            return self.offer_update(id.to_string(), files[0].clone());
         }
         // Unclear which file replaces the old one: ask.
         let mut items: Vec<(String, bool, Act)> = files.iter().map(|f| {
             let (id, file) = (id.to_string(), f.clone());
-            (file_label(f), false, act(move |a| a.apply_update(id.clone(), file.clone(), "Updated")))
+            (file_label(f), false, act(move |a| a.offer_update(id.clone(), file.clone())))
         }).collect();
         let (id, seen) = (id.to_string(), newest(&files));
         items.push(("Keep current".into(), false, act(move |a| {
@@ -846,46 +875,65 @@ impl App {
         self.open_menu(items);
     }
 
+    /// Shows what an update brings before installing it.
+    fn offer_update(&mut self, id: String, file: gb::File) {
+        let Some(m) = self.core.state.mods.get(&id) else { return };
+        let (Some(g), name) = (m.gb.clone(), m.name.clone()) else { return };
+        let url = gb::updates_url(&self.api, &g.kind, g.id);
+        self.task("Getting patch notes", move |_| net::json(&url).map(|v| gb::parse_notes(&v, g.file_date)), move |a, r| {
+            let notes = match r {
+                Ok(n) if n.is_empty() => "The author left no patch notes.".to_string(),
+                Ok(n) => {
+                    let all = n.iter().map(|n| format!("{}\n{}", n.title, n.text).trim().to_string()).collect::<Vec<_>>().join("\n\n");
+                    let cut: String = all.chars().take(500).collect();
+                    // Few lines too, so the buttons stay on screen.
+                    let short = cut.lines().take(12).collect::<Vec<_>>().join("\n");
+                    if short.len() < all.len() { format!("{short}…") } else { short }
+                }
+                Err(_) => "Couldn't load the patch notes.".to_string(),
+            };
+            let when = gb::age(file.date, dmm::util::now());
+            a.confirm(&format!("Update {name}?\n{}, {when} old\n\n{notes}", file_label(&file)), "Update", move |a| a.apply_update(id.clone(), file.clone(), "Updated"));
+        });
+    }
+
     fn apply_update(&mut self, id: String, file: gb::File, done: &'static str) {
-        let Some(g) = self.core.state.mods.get(&id).and_then(|m| m.gb.clone()) else { return };
+        let Some(m) = self.core.state.mods.get(&id) else { return };
+        let (Some(g), name) = (m.gb.clone(), m.name.clone()) else { return };
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
         }
         if !self.pending.insert(id.clone()) {
             return;
         }
-        let data = self.core.data.clone();
-        self.task(
-            "Downloading",
-            move |report| fetch_mod(&data, &file, report).map(|s| (s, file)),
-            move |a, r| {
-                let (staged, file) = match r {
-                    Ok(v) => v,
-                    Err(e) => {
-                        a.pending.remove(&id);
-                        return a.alert(&e);
-                    }
-                };
-                let pick = staged.units.iter().any(|u| !u.on);
-                let i = id.clone();
-                a.change(
-                    move |c| c.update(&i, staged, source(&g.kind, g.id, &file)),
-                    move |a, r| {
-                        a.pending.remove(&id);
-                        match r {
-                            Ok(()) => {
-                                a.updates.remove(&id);
-                                a.status = done.into();
-                                if pick {
-                                    a.files_menu(&id);
-                                }
+        self.download(&name, file.clone(), false, move |a, got| {
+            let staged = match got {
+                Ok(Got::Mod(s)) => s,
+                Ok(Got::Config(_)) => return,
+                Err(e) => {
+                    a.pending.remove(&id);
+                    return a.fail(&e);
+                }
+            };
+            let pick = staged.units.iter().any(|u| !u.on);
+            let i = id.clone();
+            a.change(
+                move |c| c.update(&i, staged, source(&g.kind, g.id, &file)),
+                move |a, r| {
+                    a.pending.remove(&id);
+                    match r {
+                        Ok(()) => {
+                            a.updates.remove(&id);
+                            a.status = done.into();
+                            if pick {
+                                a.files_menu(&id);
                             }
-                            Err(e) => a.alert(&e),
                         }
-                    },
-                );
-            },
-        );
+                        Err(e) => a.alert(&e),
+                    }
+                },
+            );
+        });
     }
 
     /// Swaps an installed mod for another file from its page.
@@ -919,71 +967,133 @@ impl App {
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
         }
+        let names: Vec<String> = self.clear_updates().iter().filter_map(|u| self.core.state.mods.get(&u.0).map(|m| m.name.clone())).collect();
+        self.confirm(&format!("Update {} mods?\n{}", names.len(), lines(&names)), "Update", |a| a.run_updates());
+    }
+
+    fn run_updates(&mut self) {
         let list = self.clear_updates();
         self.pending.extend(list.iter().map(|u| u.0.clone()));
-        let (data, total) = (self.core.data.clone(), list.len());
-        // (updated, problems)
-        let tally = Arc::new(Mutex::new((0, Vec::<String>::new())));
-        let end = tally.clone();
-        self.task(
-            "Updating",
-            move |report| {
-                for (n, (id, g, file)) in list.into_iter().enumerate() {
-                    report.status(format!("Updating {} of {total}", n + 1));
-                    // No point in downloading what can't be put in place.
-                    let got = if sys::game_running() { Err("Close Deadlock first".to_string()) } else { fetch_mod(&data, &file, report) };
-                    let tally = tally.clone();
-                    report.then(move |a| {
-                        let (i, mod_source) = (id.clone(), source(&g.kind, g.id, &file));
-                        a.change(
-                            move |c| {
-                                let old = c.state.mods.get(&i).cloned().unwrap_or_default();
-                                c.update(&i, got?, mod_source)?;
-                                // With renamed variants it can't know which to turn on.
-                                let units = c.state.mods.get(&i).map_or(&[][..], |m| &m.units);
-                                Ok(units.len() > 1 && !units.iter().any(|u| old.units.iter().any(|o| o.on && o.label == u.label)))
-                            },
-                            move |a, r| {
-                                a.pending.remove(&id);
-                                let name = a.core.state.mods.get(&id).map_or(String::new(), |m| m.name.clone());
-                                let mut t = tally.lock().unwrap();
-                                match r {
-                                    Ok(unsure) => {
-                                        a.updates.remove(&id);
-                                        t.0 += 1;
-                                        if unsure {
-                                            t.1.push(format!("{name}: updated, but check its Files menu"));
-                                        }
-                                    }
-                                    Err(e) => t.1.push(format!("{name}: {e}")),
+        let tally = Arc::new(Mutex::new(Tally { left: list.len(), ..Default::default() }));
+        for (id, g, file) in list {
+            let name = self.core.state.mods.get(&id).map_or(String::new(), |m| m.name.clone());
+            let tally = tally.clone();
+            self.download(&name.clone(), file.clone(), false, move |a, got| {
+                let i = id.clone();
+                a.change(
+                    move |c| {
+                        let staged = match got? {
+                            Got::Mod(s) => s,
+                            Got::Config(_) => return Err("not a mod".into()),
+                        };
+                        let old = c.state.mods.get(&i).cloned().unwrap_or_default();
+                        c.update(&i, staged, source(&g.kind, g.id, &file))?;
+                        // With renamed variants it can't know which to turn on.
+                        let units = c.state.mods.get(&i).map_or(&[][..], |m| &m.units);
+                        Ok(units.len() > 1 && !units.iter().any(|u| old.units.iter().any(|o| o.on && o.label == u.label)))
+                    },
+                    move |a, r| {
+                        a.pending.remove(&id);
+                        let mut t = tally.lock().unwrap();
+                        t.left -= 1;
+                        match r {
+                            Ok(unsure) => {
+                                a.updates.remove(&id);
+                                t.done += 1;
+                                if unsure {
+                                    t.problems.push(format!("{name}: updated, but check its Files menu"));
                                 }
-                            },
-                        );
-                    });
-                }
-            },
-            // Queued behind the updates, so it runs once they are all done.
-            move |a, _| a.change(|_| Ok(()), move |a, _| {
-                let t = end.lock().unwrap();
-                a.status = format!("Updated mods: {}", t.0);
-                if !t.1.is_empty() {
-                    let more = if t.1.len() > 8 { format!("\nand {} more", t.1.len() - 8) } else { String::new() };
-                    a.alert(&format!("{}{more}", t.1.iter().take(8).cloned().collect::<Vec<_>>().join("\n")));
-                }
-            }),
-        );
+                            }
+                            Err(e) if e == CANCELLED => {}
+                            Err(e) => t.problems.push(format!("{name}: {e}")),
+                        }
+                        if t.left == 0 {
+                            a.status = format!("Updated mods: {}", t.done);
+                            if !t.problems.is_empty() {
+                                a.alert(&lines(&t.problems));
+                            }
+                        }
+                    },
+                );
+            });
+        }
     }
 
     // ---- settings ----
 
-    pub fn settings_menu(&mut self) {
-        let mut items: Vec<(String, bool, Act)> = vec![("Game folder".into(), false, act(|a| a.choose_game()))];
-        if !self.dmm_dirs.is_empty() {
-            items.push(("Import from DMM".into(), false, act(|a| a.import_dmm())));
+    pub fn set(&mut self, f: impl FnOnce(&mut Settings) + Send + 'static) {
+        self.change(
+            |c| {
+                f(&mut c.state.settings);
+                c.save()
+            },
+            |a, r| {
+                super::apply_settings(a.hwnd, &a.core.state.settings);
+                // The search boxes paint themselves.
+                unsafe { windows_sys::Win32::Graphics::Gdi::RedrawWindow(a.hwnd, std::ptr::null(), std::ptr::null_mut(), 0x0081) };
+                if let Err(e) = r {
+                    a.alert(&e);
+                }
+                if a.core.state.settings.detailed {
+                    a.fetch_abouts();
+                }
+            },
+        );
+    }
+
+    /// Descriptions for mods installed before they were kept.
+    fn fetch_abouts(&mut self) {
+        let list: Vec<(String, Source)> = self.core.state.mods.iter().filter(|(_, m)| m.about.is_empty()).filter_map(|(id, m)| Some((id.clone(), m.gb.clone()?))).collect();
+        if list.is_empty() || !self.pending.insert("abouts".into()) {
+            return;
         }
-        items.push(("Open app folder".into(), false, act(|a| {
-            sys::open(&a.core.data);
-        })));
+        let api = self.api.clone();
+        self.job(
+            move |_| {
+                let one = |g: &Source| gb::parse_page(&g.kind, &net::json(&gb::profile_url(&api, &g.kind, g.id))?);
+                // A space marks a page without one, so it isn't asked again.
+                list.iter().filter_map(|(id, g)| Some((id.clone(), one(g).ok().map(|p| about(&p))?))).map(|(id, t)| (id, if t.is_empty() { " ".into() } else { t })).collect::<Vec<(String, String)>>()
+            },
+            |a, found| {
+                a.pending.remove("abouts");
+                if !found.is_empty() {
+                    a.edit(move |c| {
+                        for (id, text) in found {
+                            if let Some(m) = c.state.mods.get_mut(&id) {
+                                m.about = text;
+                            }
+                        }
+                        c.save()
+                    });
+                }
+            },
+        );
+    }
+
+    pub fn theme_menu(&mut self) {
+        let items = super::gfx::THEMES.iter().map(|t| {
+            (t.name.to_string(), t.name == super::gfx::th().name, act(|a| a.set(|s| s.theme = t.name.into())))
+        }).collect();
         self.open_menu(items);
+    }
+
+    pub fn limit_menu(&mut self) {
+        let now = self.core.state.settings.limit_kb;
+        let items = [0, 512, 1024, 2048, 5120, 10240, 25600].into_iter().map(|kb| (limit_label(kb), kb == now, act(move |a| a.set(move |s| s.limit_kb = kb)))).collect();
+        self.open_menu(items);
+    }
+
+    pub fn view_menu(&mut self) {
+        let now = self.core.state.settings.detailed;
+        let items = [("Compact", false), ("Detailed", true)].into_iter().map(|(l, v)| (l.to_string(), v == now, act(move |a| a.set(move |s| s.detailed = v)))).collect();
+        self.open_menu(items);
+    }
+}
+
+pub fn limit_label(kb: u32) -> String {
+    match kb {
+        0 => "Unlimited".into(),
+        kb if kb < 1024 => format!("{kb} KB/s"),
+        kb => format!("{} MB/s", kb / 1024),
     }
 }

@@ -14,6 +14,13 @@ Windows may warn about an unknown publisher because the file isn't signed: choos
 
 Your library lives in `%LOCALAPPDATA%\DMM`, including backups of `gameinfo.gi`.
 
+## What it touches
+
+- Writes: `%LOCALAPPDATA%\DMM`, and in the Deadlock folder only `game\citadel\addons` and `game\citadel\gameinfo.gi`. "Save to file" writes where you choose.
+- Reads besides that: Steam's location and library list, the names of running programs (to see if Deadlock is open), files you add, and Deadlock Mod Manager's library if you import it.
+- Internet: only `gamebanana.com`, and only when you browse, install or check for updates.
+- Downloads are matched against GameBanana's checksum and virus scan result. Only `.vpk` files, or `gameinfo.gi` for configs, are unpacked. Nothing downloaded is ever run.
+
 ## Build
 
 ```

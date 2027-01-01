@@ -641,6 +641,96 @@ fn reinstalling_repairs_a_mod_with_missing_files() {
 }
 
 #[test]
+fn installing_into_a_chosen_profile() {
+    let s = Sandbox::new("place");
+    let mut c = s.core();
+    let skin = |c: &Core, n: &str, x| stage(&c.data, &s.vpk_with(n, &["models/heroes_wip/inferno/x.vmdl_c"], x)).unwrap();
+    let red = c.add(skin(&c, "red.vpk", 1), None, None, None, true).unwrap();
+    c.new_profile("Ranked").unwrap();
+    c.switch_profile(0).unwrap();
+    let place = |profile: Option<(usize, &str)>, on| dmm::model::Place { profile: profile.map(|p| (p.0, p.1.to_string())), on };
+    let on = |c: &Core, p: usize, id: &str| c.state.profiles[p].mods.iter().any(|e| e.id == id && e.on);
+    // Into the other profile: the game folder doesn't change, one skin per hero there.
+    let before = fs::read(s.addons().join("pak01_dir.vpk")).unwrap();
+    let blue = c.install(skin(&c, "blue.vpk", 2), None, None, None, " About it ", &place(Some((1, "Ranked")), true)).unwrap();
+    assert_eq!(c.state.mods[&blue].about, "About it");
+    assert!(on(&c, 1, &blue) && !on(&c, 1, &red) && on(&c, 0, &red) && !on(&c, 0, &blue));
+    assert_eq!(fs::read(s.addons().join("pak01_dir.vpk")).unwrap(), before);
+    assert_eq!(c.pak_numbers().get(&red), Some(&vec![1]));
+    let off = c.install(skin(&c, "off.vpk", 3), None, None, None, "", &place(None, false)).unwrap();
+    assert!(!c.is_on(&off) && c.is_on(&red));
+    // That profile is gone by the time the download ends: use the current one.
+    let late = c.install(skin(&c, "late.vpk", 4), None, None, None, "", &place(Some((5, "Gone")), true)).unwrap();
+    assert!(c.is_on(&late) && !c.is_on(&red));
+}
+
+/// Everything the app does, then: what changed outside its own folder?
+#[test]
+fn only_addons_and_gameinfo_are_ever_changed() {
+    let s = Sandbox::new("scope");
+    for f in ["game/bin/win64/deadlock.exe", "game/citadel/pak01_dir.vpk", "game/citadel/cfg/user.cfg", "game/core/pak01_dir.vpk"] {
+        let p = s.game().join(f);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, f).unwrap();
+    }
+    fs::write(s.root.join("Steam/steam.exe"), "steam").unwrap();
+    let mod_zip = s.zip("m.zip", &[("a.vpk", vpk::build(&["a/a.txt"])), ("virus.exe", b"MZ".to_vec()), ("setup.bat", b"x".to_vec())]);
+    let cfg = s.root.join("src/low.gi");
+    fs::write(&cfg, STOCK.replace("400", "60")).unwrap();
+    let outside = |s: &Sandbox| {
+        let mut all = Vec::new();
+        snapshot(&s.root, &mut all);
+        all.retain(|(p, _)| !p.starts_with(s.root.join("data")) && !p.starts_with(s.addons()) && p != &steam::gameinfo_path(&s.game()));
+        all
+    };
+    let before = outside(&s);
+    let mut c = s.core();
+    let a = s.add(&mut c, &mod_zip, true);
+    let b = s.add(&mut c, &s.root.join("src/m.zip"), true);
+    c.reorder(&b, 0).unwrap();
+    let id = c.add_config(&cfg, "low", 0).unwrap();
+    c.use_config(&id).unwrap();
+    c.restore_config().unwrap();
+    c.update(&a, stage(&c.data, &mod_zip).unwrap(), Default::default()).unwrap();
+    c.rollback(&a).unwrap();
+    c.all_off().unwrap();
+    c.back_on().unwrap();
+    c.check_game().unwrap();
+    c.delete(&a).unwrap();
+    assert!(outside(&s) == before);
+    // And nothing runnable was unpacked anywhere.
+    let mut all = Vec::new();
+    snapshot(&c.data, &mut all);
+    snapshot(&s.addons(), &mut all);
+    assert!(all.iter().all(|(p, _)| p.extension().is_some_and(|e| ["vpk", "gi", "json", "bak"].contains(&e.to_str().unwrap()))));
+}
+
+#[test]
+fn download_rules_ages_and_notes() {
+    use gamebanana::*;
+    for ok in ["https://gamebanana.com/dl/1", "https://filecache31.gamebanana.com/mods/a.zip"] {
+        assert!(trusted(ok), "{ok}");
+    }
+    for bad in ["http://gamebanana.com/dl/1", "https://evil.com/gamebanana.com", "https://evilgamebanana.com/a", "https://gamebanana.com.evil.com/", "https://gamebanana.com@evil.com/", "https://evil.com\\@x.gamebanana.com/", "file:///c:/x"] {
+        assert!(!trusted(bad), "{bad}");
+    }
+    let file = |url: &str, av: &str| serde_json::json!({"_idRow": 1, "_sFile": "a.zip", "_sDownloadUrl": url, "_sAvResult": av});
+    let list = parse_files(&serde_json::json!({"_aFiles": [file("https://evil.com/a", "clean"), file("https://gamebanana.com/dl/1", "clean"), file("https://gamebanana.com/dl/2", "infected")]}));
+    assert_eq!(list.iter().map(|f| f.flagged).collect::<Vec<_>>(), [false, true]);
+
+    let now = 1_800_000_000;
+    assert!(!is_old(now - 89 * 86400, now) && is_old(now - 90 * 86400, now) && !is_old(0, now));
+    assert_eq!([age(now, now), age(now - 86400, now), age(now - 95 * 86400, now), age(now - 800 * 86400, now)], ["less than a day", "1 day", "3 months", "2 years"]);
+
+    let v = serde_json::json!({"_aRecords": [
+        {"_sName": "Portraits", "_sVersion": "4.1", "_tsDateAdded": 30, "_sText": "<p>Thanks &amp; enjoy</p>", "_aChangeLog": [{"text": "Fixed Sinclair", "cat": ""}]},
+        {"_sName": "Old", "_tsDateAdded": 10, "_sText": "x", "_aChangeLog": null}]});
+    let n = parse_notes(&v, 20);
+    assert_eq!(n.len(), 1);
+    assert_eq!((n[0].title.as_str(), n[0].text.as_str()), ("Portraits (4.1)", "• Fixed Sinclair\nThanks & enjoy"));
+}
+
+#[test]
 fn reads_gamebanana_answers() {
     let v = serde_json::json!({"_aMetadata": {"_bIsComplete": false}, "_aRecords": [
         {"_idRow": 1, "_sModelName": "Mod", "_sName": "Skin", "_aSubmitter": {"_sName": "me"},

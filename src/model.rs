@@ -24,12 +24,33 @@ pub struct State {
     /// Hash of the gameinfo.gi written for the active config.
     pub config_hash: String,
     pub offered_import: bool,
+    pub settings: Settings,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    /// Download speed limit in KB per second; 0 is none.
+    pub limit_kb: u32,
+    /// Show two lines per mod.
+    pub detailed: bool,
+}
+
+/// Where a new mod goes.
+#[derive(Clone, Default, Debug)]
+pub struct Place {
+    /// Position and name of a profile; the current one if unset.
+    pub profile: Option<(usize, String)>,
+    pub on: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Mod {
     pub name: String,
+    /// A short description.
+    pub about: String,
     /// Set only for hero skins.
     pub hero: Option<String>,
     pub gb: Option<Source>,
