@@ -384,6 +384,8 @@ pub fn run() {
         // Dark title bar.
         let on = 1i32;
         DwmSetWindowAttribute(hwnd, 20, (&on as *const i32).cast(), 4);
+        // No opening animation: DWMWA_TRANSITIONS_FORCEDISABLED.
+        DwmSetWindowAttribute(hwnd, 3, (&on as *const i32).cast(), 4);
 
         let loaded = Core::load(&data, sys::game_running);
         let (core, warning) = match loaded {
