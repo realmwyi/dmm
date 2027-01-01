@@ -815,6 +815,14 @@ fn identified_mods_are_added_with_their_page() {
     assert_eq!(read(r#"[{"matchedVpk":{"submissionType":"mod","submissionId":"1"},"match":{"certainty":70,"matchType":"fastHashAndSize"}}]"#), Ok(None));
     assert_eq!(read("[]"), Ok(None));
     assert!(read(r#"{"error":1}"#).is_err());
+    // Whatever the server sends, only two numbers and a text come out of it.
+    for id in ["../../evil", "1/../2", "https://evil.example/a.exe", "-1", "0", "99999999999999999999999"] {
+        let hostile = serde_json::json!([{"matchedVpk": {"submissionType": "mod", "submissionId": id, "fileId": id, "url": "https://evil.example/a.exe"}, "match": {"matchType": "sha256"}}]);
+        assert_eq!(lookup::answer(&hostile), Ok(None), "{id}");
+    }
+    let hostile = read(r#"[{"matchedVpk":{"submissionType":"mod","submissionId":"5","fileId":"../a.exe","mod":{"name":"C:\\Windows\\evil.exe"}},"match":{"matchType":"sha256"}}]"#).unwrap().unwrap();
+    assert_eq!((hostile.id, hostile.file), (5, None));
+    assert!(read(r#""MZ""#).is_err());
 
     let mut c = s.core();
     c.check_game().unwrap();
