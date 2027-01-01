@@ -928,7 +928,13 @@ impl App {
         let shown = unsafe { IsWindowVisible(input) != 0 };
         self.place_edit(input, field);
         if has_input && !shown {
-            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(input) };
+            // Set again at its real width, or the start stays scrolled away.
+            let text = sys::wide(window_text(input));
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(input);
+                SetWindowTextW(input, text.as_ptr());
+                SendMessageW(input, 0x00B1, 0, -1);
+            }
         }
         let mut x = r.x + r.w - self.p(14);
         for (i, label) in labels.iter().enumerate().rev() {
