@@ -69,7 +69,7 @@ impl Core {
                 list.push(Entry { id: id.clone(), on: false });
             }
         }
-        self.state.profiles.push(Profile { name: name.chars().take(60).collect(), mods: list, from: String::new() });
+        self.state.profiles.push(Profile { name: name.chars().take(60).collect(), mods: list, ..Default::default() });
         self.switch_profile(self.state.profiles.len() - 1).inspect_err(|_| {
             self.state.profiles.pop();
             let _ = self.save();

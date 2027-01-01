@@ -598,6 +598,49 @@ fn import_brings_over_everything_that_was_loading() {
 }
 
 #[test]
+fn all_mods_off_and_back_on() {
+    let s = Sandbox::new("alloff");
+    let mut c = s.core();
+    let skin = |n: &str, x| s.vpk_with(n, &["models/heroes_wip/inferno/x.vmdl_c"], x);
+    let a = s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    let b = s.add(&mut c, &s.vpk("b.vpk", &["b/b.txt"]), false);
+    let red = s.add(&mut c, &skin("red.vpk", 1), true);
+    let blue = s.add(&mut c, &skin("blue.vpk", 2), false);
+    let d = s.add(&mut c, &s.vpk("d.vpk", &["d/d.txt"]), true);
+    let on = |c: &Core| [&a, &b, &red, &blue, &d].map(|i| c.is_on(i));
+    assert!(!c.resting());
+    c.all_off().unwrap();
+    assert!(paks(&s.addons()).is_empty() && c.resting());
+    // Survives a restart.
+    let mut c = s.core();
+    c.back_on().unwrap();
+    assert_eq!(on(&c), [true, false, true, false, true]);
+    assert!(!c.resting());
+    // One at a time: `d` turns out to be the bad one, and a new skin is chosen.
+    c.all_off().unwrap();
+    c.set_on(&d, true).unwrap();
+    c.set_on(&d, false).unwrap();
+    c.set_on(&blue, true).unwrap();
+    c.delete(&a).unwrap();
+    c.back_on().unwrap();
+    assert_eq!(on(&c), [false, false, false, true, false]);
+    assert!(!c.resting());
+}
+
+#[test]
+fn reinstalling_repairs_a_mod_with_missing_files() {
+    let s = Sandbox::new("repair");
+    let mut c = s.core();
+    let a = s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    fs::remove_dir_all(c.data.join("store").join(&a)).unwrap();
+    fs::remove_file(s.addons().join("pak01_dir.vpk")).unwrap();
+    let again = stage(&c.data, &s.vpk("a.vpk", &["a/a.txt"])).unwrap();
+    c.update(&a, again, Default::default()).unwrap();
+    assert!(!c.missing(&a) && c.state.mods[&a].previous.is_none());
+    assert_eq!(paks(&s.addons()), ["pak01_dir.vpk"]);
+}
+
+#[test]
 fn reads_gamebanana_answers() {
     let v = serde_json::json!({"_aMetadata": {"_bIsComplete": false}, "_aRecords": [
         {"_idRow": 1, "_sModelName": "Mod", "_sName": "Skin", "_aSubmitter": {"_sName": "me"},

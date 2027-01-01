@@ -249,7 +249,7 @@ impl Core {
                 }
             }
             let title = format!("DMM {}", title.replace(" Profile", ""));
-            self.state.profiles.push(Profile { name: title, mods: list, from: pid });
+            self.state.profiles.push(Profile { name: title, mods: list, from: pid, ..Default::default() });
             report.first.get_or_insert(self.state.profiles.len() - 1);
             report.profiles += 1;
         }

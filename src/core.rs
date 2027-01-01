@@ -371,6 +371,7 @@ impl Core {
         let result = self.attempt(|c| {
             fs::create_dir_all(&folder).map_err(io("create", &folder))?;
             fs::rename(&staged.dir, &new).map_err(io("store", &staged.dir))?;
+            let broken = c.missing(id);
             let m = c.state.mods.get_mut(id).ok_or("That mod no longer exists")?;
             let mut units = staged.units.clone();
             // Keep the same variants enabled when the file names still match.
@@ -381,7 +382,8 @@ impl Core {
                 }
             }
             let old = Version { dir: m.dir.clone(), units: std::mem::replace(&mut m.units, units), gb: m.gb.replace(gb) };
-            let gone = m.previous.replace(Box::new(old));
+            // Files that are gone are no use for a rollback.
+            let gone = if broken { None } else { m.previous.replace(Box::new(old)) };
             m.dir = next.to_string();
             c.apply()?;
             Ok(gone)
@@ -429,13 +431,48 @@ impl Core {
             _ => HashSet::new(),
         };
         self.attempt(|c| {
-            for e in &mut c.profile_mut().mods {
+            let p = c.profile_mut();
+            if !on {
+                // Turned off on purpose, so "Turn back on" leaves it off.
+                p.resting.retain(|r| r != id);
+            }
+            for e in &mut p.mods {
                 if e.id == id {
                     e.on = on;
                 } else if same.contains(&e.id) {
                     e.on = false;
                 }
             }
+            c.apply()
+        })
+    }
+
+    /// Whether "Turn all off" left mods to turn back on.
+    pub fn resting(&self) -> bool {
+        let p = self.profile();
+        p.mods.iter().any(|e| !e.on && p.resting.contains(&e.id))
+    }
+
+    pub fn all_off(&mut self) -> Result<()> {
+        self.attempt(|c| {
+            let p = c.profile_mut();
+            p.resting = p.mods.iter().filter(|e| e.on).map(|e| e.id.clone()).collect();
+            p.mods.iter_mut().for_each(|e| e.on = false);
+            c.apply()
+        })
+    }
+
+    /// Turns on what `all_off` turned off, except a skin whose hero has
+    /// another one on by now.
+    pub fn back_on(&mut self) -> Result<()> {
+        self.attempt(|c| {
+            let hero = |id: &str| c.state.mods.get(id).and_then(|m| m.hero.clone());
+            let p = c.profile();
+            let mut taken: HashSet<String> = p.mods.iter().filter(|e| e.on).filter_map(|e| hero(&e.id)).collect();
+            let wake: HashSet<String> = p.mods.iter().filter(|e| !e.on && p.resting.contains(&e.id) && hero(&e.id).is_none_or(|h| taken.insert(h))).map(|e| e.id.clone()).collect();
+            let p = c.profile_mut();
+            p.resting.clear();
+            p.mods.iter_mut().filter(|e| wake.contains(&e.id)).for_each(|e| e.on = true);
             c.apply()
         })
     }
@@ -497,7 +534,7 @@ impl Core {
         self.check_closed()?;
         let mods = self.profile().mods.clone();
         let name = if name.trim().is_empty() { "Profile" } else { name.trim() };
-        self.state.profiles.push(Profile { name: name.to_string(), mods, from: String::new() });
+        self.state.profiles.push(Profile { name: name.to_string(), mods, resting: self.profile().resting.clone(), from: String::new() });
         self.state.active = self.state.profiles.len() - 1;
         self.save()
     }

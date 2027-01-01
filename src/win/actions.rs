@@ -5,6 +5,7 @@ use dmm::gamebanana as gb;
 use dmm::model::Source;
 use dmm::{heroes, import, share, steam};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW;
 
 const MAX_DOWNLOAD: u64 = 4 << 30;
@@ -67,6 +68,10 @@ fn file_label(f: &gb::File) -> String {
     let note = if f.note.is_empty() { String::new() } else { format!(" · {}", f.note) };
     let name: String = format!("{}{note}", f.name).chars().take(60).collect();
     format!("{name} ({} MB)", (f.size >> 20).max(1))
+}
+
+fn newest(files: &[gb::File]) -> u64 {
+    files.iter().map(|f| f.date).max().unwrap_or(0)
 }
 
 impl App {
@@ -298,6 +303,10 @@ impl App {
             add("Open on GameBanana", act(move |_| {
                 sys::open(&url);
             }));
+        }
+        if m.gb.is_some() {
+            let i = id.to_string();
+            add("Change file", act(move |a| a.change_file(&i)));
         }
         if m.previous.is_some() {
             let i = id.to_string();
@@ -692,8 +701,13 @@ impl App {
                     Ok(page) if page.files.is_empty() => a.alert("This mod has no downloadable files"),
                     Ok(page) if page.files.len() == 1 => a.install_file(page.item, page.files[0].clone(), configs),
                     Ok(page) => {
+                        // All of these were on offer, so none is an update.
+                        let seen = newest(&page.files);
                         let items = page.files.iter().map(|f| {
-                            let (item, file) = (page.item.clone(), f.clone());
+                            let (item, mut file) = (page.item.clone(), f.clone());
+                            if !configs {
+                                file.date = seen;
+                            }
                             (file_label(f), false, act(move |a| a.install_file(item.clone(), file.clone(), configs)))
                         }).collect();
                         a.open_menu(items);
@@ -816,14 +830,14 @@ impl App {
     pub fn update_mod(&mut self, id: &str) {
         let Some(files) = self.updates.get(id).cloned() else { return };
         if files.len() == 1 {
-            return self.apply_update(id.to_string(), files[0].clone());
+            return self.apply_update(id.to_string(), files[0].clone(), "Updated");
         }
         // Unclear which file replaces the old one: ask.
         let mut items: Vec<(String, bool, Act)> = files.iter().map(|f| {
             let (id, file) = (id.to_string(), f.clone());
-            (file_label(f), false, act(move |a| a.apply_update(id.clone(), file.clone())))
+            (file_label(f), false, act(move |a| a.apply_update(id.clone(), file.clone(), "Updated")))
         }).collect();
-        let (id, seen) = (id.to_string(), files.iter().map(|f| f.date).max().unwrap_or(0));
+        let (id, seen) = (id.to_string(), newest(&files));
         items.push(("Keep current".into(), false, act(move |a| {
             a.updates.remove(&id);
             let id = id.clone();
@@ -832,7 +846,7 @@ impl App {
         self.open_menu(items);
     }
 
-    fn apply_update(&mut self, id: String, file: gb::File) {
+    fn apply_update(&mut self, id: String, file: gb::File, done: &'static str) {
         let Some(g) = self.core.state.mods.get(&id).and_then(|m| m.gb.clone()) else { return };
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
@@ -842,7 +856,7 @@ impl App {
         }
         let data = self.core.data.clone();
         self.task(
-            "Updating",
+            "Downloading",
             move |report| fetch_mod(&data, &file, report).map(|s| (s, file)),
             move |a, r| {
                 let (staged, file) = match r {
@@ -861,7 +875,7 @@ impl App {
                         match r {
                             Ok(()) => {
                                 a.updates.remove(&id);
-                                a.status = "Updated".into();
+                                a.status = done.into();
                                 if pick {
                                     a.files_menu(&id);
                                 }
@@ -871,6 +885,92 @@ impl App {
                     },
                 );
             },
+        );
+    }
+
+    /// Swaps an installed mod for another file from its page.
+    fn change_file(&mut self, id: &str) {
+        let Some(g) = self.core.state.mods.get(id).and_then(|m| m.gb.clone()) else { return };
+        if let Err(e) = self.core.check_closed() {
+            return self.alert(&e);
+        }
+        let (id, url) = (id.to_string(), gb::files_url(&self.api, &g.kind, g.id));
+        self.task("Getting file list", move |_| net::json(&url).map(|v| gb::parse_files(&v)), move |a, r| match r {
+            Ok(files) if files.is_empty() => a.alert("This mod has no downloadable files"),
+            Ok(files) => {
+                let seen = newest(&files);
+                let items = files.iter().map(|f| {
+                    let (id, mut file) = (id.clone(), f.clone());
+                    file.date = seen;
+                    (file_label(f), f.id == g.file_id, act(move |a| a.apply_update(id.clone(), file.clone(), "File changed")))
+                }).collect();
+                a.open_menu(items);
+            }
+            Err(e) => a.alert(&e),
+        });
+    }
+
+    /// Updates with one clear new file. The others need the player to choose.
+    pub fn clear_updates(&self) -> Vec<(String, Source, gb::File)> {
+        self.updates.iter().filter(|(id, f)| f.len() == 1 && !self.pending.contains(*id)).filter_map(|(id, f)| Some((id.clone(), self.core.state.mods.get(id)?.gb.clone()?, f[0].clone()))).collect()
+    }
+
+    pub fn update_all(&mut self) {
+        if let Err(e) = self.core.check_closed() {
+            return self.alert(&e);
+        }
+        let list = self.clear_updates();
+        self.pending.extend(list.iter().map(|u| u.0.clone()));
+        let (data, total) = (self.core.data.clone(), list.len());
+        // (updated, problems)
+        let tally = Arc::new(Mutex::new((0, Vec::<String>::new())));
+        let end = tally.clone();
+        self.task(
+            "Updating",
+            move |report| {
+                for (n, (id, g, file)) in list.into_iter().enumerate() {
+                    report.status(format!("Updating {} of {total}", n + 1));
+                    // No point in downloading what can't be put in place.
+                    let got = if sys::game_running() { Err("Close Deadlock first".to_string()) } else { fetch_mod(&data, &file, report) };
+                    let tally = tally.clone();
+                    report.then(move |a| {
+                        let (i, mod_source) = (id.clone(), source(&g.kind, g.id, &file));
+                        a.change(
+                            move |c| {
+                                let old = c.state.mods.get(&i).cloned().unwrap_or_default();
+                                c.update(&i, got?, mod_source)?;
+                                // With renamed variants it can't know which to turn on.
+                                let units = c.state.mods.get(&i).map_or(&[][..], |m| &m.units);
+                                Ok(units.len() > 1 && !units.iter().any(|u| old.units.iter().any(|o| o.on && o.label == u.label)))
+                            },
+                            move |a, r| {
+                                a.pending.remove(&id);
+                                let name = a.core.state.mods.get(&id).map_or(String::new(), |m| m.name.clone());
+                                let mut t = tally.lock().unwrap();
+                                match r {
+                                    Ok(unsure) => {
+                                        a.updates.remove(&id);
+                                        t.0 += 1;
+                                        if unsure {
+                                            t.1.push(format!("{name}: updated, but check its Files menu"));
+                                        }
+                                    }
+                                    Err(e) => t.1.push(format!("{name}: {e}")),
+                                }
+                            },
+                        );
+                    });
+                }
+            },
+            // Queued behind the updates, so it runs once they are all done.
+            move |a, _| a.change(|_| Ok(()), move |a, _| {
+                let t = end.lock().unwrap();
+                a.status = format!("Updated mods: {}", t.0);
+                if !t.1.is_empty() {
+                    let more = if t.1.len() > 8 { format!("\nand {} more", t.1.len() - 8) } else { String::new() };
+                    a.alert(&format!("{}{more}", t.1.iter().take(8).cloned().collect::<Vec<_>>().join("\n")));
+                }
+            }),
         );
     }
 

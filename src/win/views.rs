@@ -221,12 +221,27 @@ impl App {
     fn paint_mods(&mut self, body: R) -> R {
         let (pad, bar, bh) = (self.p(8), self.p(BAR), self.p(26));
         let by = body.y + (bar - bh) / 2;
-        let upd = self.text_width("Check updates");
-        let add = self.text_width("Add files");
-        let right = body.x + body.w - pad;
-        self.button(R::new(right - upd, by, upd, bh), "Check updates", false, act(|a| a.check_updates()));
-        self.button(R::new(right - upd - add - self.p(6), by, add, bh), "Add files", false, act(|a| a.add_files()));
-        let search = R::new(pad, by, (body.w - upd - add - self.p(30)).min(self.p(320)), bh);
+        // Right to left.
+        let mut bar_buttons: Vec<(&str, Act)> = Vec::new();
+        bar_buttons.push(("Check updates", act(|a| a.check_updates())));
+        bar_buttons.push(("Add files", act(|a| a.add_files())));
+        if self.core.resting() {
+            bar_buttons.push(("Turn back on", act(|a| a.edit(|c| c.back_on()))));
+        } else if self.core.profile().mods.iter().any(|e| e.on) {
+            bar_buttons.push(("Turn all off", act(|a| a.edit(|c| c.all_off()))));
+        }
+        // Last, so nothing slides under the mouse when it goes.
+        if self.clear_updates().len() > 1 {
+            bar_buttons.push(("Update all", act(|a| a.update_all())));
+        }
+        let mut x = body.x + body.w - pad;
+        for (label, f) in bar_buttons {
+            let w = self.text_width(label);
+            x -= w;
+            self.button(R::new(x, by, w, bh), label, false, f);
+            x -= self.p(6);
+        }
+        let search = R::new(pad, by, (x - pad - self.p(6)).min(self.p(320)), bh);
         let mut view = R::new(body.x, body.y + bar, body.w, body.h - bar);
 
         if self.survey.foreign > 0 {

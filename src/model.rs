@@ -78,6 +78,8 @@ pub struct Profile {
     pub name: String,
     /// In load order; earlier wins.
     pub mods: Vec<Entry>,
+    /// What was on before "Turn all off".
+    pub resting: Vec<String>,
     /// Its id in Deadlock Mod Manager.
     pub from: String,
 }
