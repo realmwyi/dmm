@@ -488,7 +488,10 @@ impl Core {
     pub fn link(&mut self, id: &str, gb: Source, name: &str, about: &str) -> Result<()> {
         if let Some(m) = self.state.mods.get_mut(id) {
             m.gb = Some(gb);
-            m.name = name.chars().take(120).collect();
+            // A name the player typed stays; "Sounds (pak05)" and the like don't.
+            if m.name.to_lowercase().contains("pak") {
+                m.name = name.chars().take(120).collect();
+            }
             m.about = about.chars().take(200).collect();
         }
         self.save()

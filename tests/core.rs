@@ -767,6 +767,18 @@ fn first_run_with_mods_already_in_the_game() {
     assert_eq!((t.mods, t.skipped.len()), (1, 1));
     assert!(c.state.mods.values().any(|m| m.name == "Sounds (pak05)"));
 
+    // Linked to a page without knowing the file, only newer files count.
+    let ids: Vec<String> = ["Ninja Haze", "Sounds (pak05)"].iter().map(|n| c.state.mods.iter().find(|m| m.1.name == *n).unwrap().0.clone()).collect();
+    let from = dmm::model::Source { kind: "Mod".into(), id: 7, file_date: 1000, ..Default::default() };
+    for id in &ids {
+        c.link(id, from.clone(), "Page name", "").unwrap();
+    }
+    assert_eq!(c.state.mods[&ids[0]].name, "Ninja Haze", "a typed name stays");
+    assert_eq!(c.state.mods[&ids[1]].name, "Page name");
+    let file = |id, date| gamebanana::File { id, name: "a.zip".into(), date, ..Default::default() };
+    assert!(matches!(gamebanana::pick_update(&from, &[file(1, 900)]), gamebanana::Update::Current));
+    assert!(matches!(gamebanana::pick_update(&from, &[file(1, 900), file(2, 1100)]), gamebanana::Update::Ask(f) if f[0].id == 2));
+
     // The config gets a name without changing a byte.
     c.adopt_config("Potato").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), mine);
