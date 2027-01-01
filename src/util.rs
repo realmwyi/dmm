@@ -181,3 +181,13 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     }
     Some(out)
 }
+
+/// A file size to show, such as "16 KB" or "19.2 MB".
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0 => "0 KB".into(),
+        // Rounded up to a full megabyte from here.
+        1..=1_048_063 => format!("{} KB", ((bytes + 512) / 1024).max(1)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}

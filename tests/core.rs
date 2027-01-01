@@ -841,6 +841,12 @@ fn identified_mods_are_added_with_their_page() {
 }
 
 #[test]
+fn sizes_read_well() {
+    let shown = [0, 1, 16_298, 1_048_063, 1_048_064, 20_124_712].map(util::size);
+    assert_eq!(shown, ["0 KB", "1 KB", "16 KB", "1023 KB", "1.0 MB", "19.2 MB"]);
+}
+
+#[test]
 fn reads_gamebanana_answers() {
     let v = serde_json::json!({"_aMetadata": {"_bIsComplete": false}, "_aRecords": [
         {"_idRow": 1, "_sModelName": "Mod", "_sName": "Skin", "_aSubmitter": {"_sName": "me"},

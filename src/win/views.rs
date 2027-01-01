@@ -678,16 +678,16 @@ impl App {
             }
             let (name, active, paused, can_pause) = (d.name.clone(), d.active(), d.paused(), d.can_pause());
             let (done, total) = (d.done, d.total);
-            let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
-            let size = format!("{} of {} MB", mb(done), mb(total));
+            use dmm::util::size as show;
+            let size = format!("{} of {}", show(done), show(total));
             let (line, color) = match &d.phase {
                 _ if d.held() => ("Waiting for Deadlock to close".to_string(), th().warn),
                 _ if paused => (format!("Paused, {size}"), th().warn),
                 Phase::Waiting => ("Waiting".to_string(), th().dim),
-                Phase::Running if d.speed > 0 => (format!("{size}, {} MB/s", mb(d.speed)), th().dim),
+                Phase::Running if d.speed > 0 => (format!("{size}, {}/s", show(d.speed)), th().dim),
                 Phase::Running => (size, th().dim),
                 Phase::Unpacking => ("Unpacking".to_string(), th().dim),
-                Phase::Done => (format!("Done, {} MB", mb(total)), th().accent),
+                Phase::Done => (format!("Done, {}", show(total)), th().accent),
                 Phase::Failed(e) => (e.clone(), if e == super::downloads::CANCELLED { th().dim } else { th().bad }),
             };
             let mut end = r.x + r.w - pad;

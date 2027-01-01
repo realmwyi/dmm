@@ -25,7 +25,7 @@ fn skin_of(item: &gb::Item, staged: &Staged) -> Option<&'static str> {
 fn file_label(f: &gb::File) -> String {
     let note = if f.note.is_empty() { String::new() } else { format!(" · {}", f.note) };
     let name: String = format!("{}{note}", f.name).chars().take(60).collect();
-    format!("{name} ({} MB)", (f.size >> 20).max(1))
+    format!("{name} ({})", dmm::util::size(f.size))
 }
 
 fn newest(files: &[gb::File]) -> u64 {
@@ -243,7 +243,7 @@ impl App {
     pub fn explain_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n) else { return };
         let who = if self.survey.managed { "Another mod manager put it there." } else { "It was there before, or was added by hand." };
-        let text = format!("{}_dir.vpk isn't from this app. {who}\n{}\nGame files it changes: {}\nSize: {:.1} MB", u.pak, u.known.as_ref().map_or(format!("Looks like: {}", u.guess), |k| format!("On GameBanana: {}", k.name)), u.changes, u.size as f64 / 1_048_576.0);
+        let text = format!("{}_dir.vpk isn't from this app. {who}\n{}\nGame files it changes: {}\nSize: {}", u.pak, u.known.as_ref().map_or(format!("Looks like: {}", u.guess), |k| format!("On GameBanana: {}", k.name)), u.changes, dmm::util::size(u.size));
         self.alert(&text);
     }
 
