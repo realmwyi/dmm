@@ -4,7 +4,7 @@ A small Deadlock mod manager for Windows: one `.exe`, nothing to install.
 
 ## Use
 
-Run `dmm.exe`. It finds Deadlock through Steam, or asks once.
+Download `dmm.exe` from [Releases](https://github.com/realmwyi/dmm/releases/latest) and run it. It finds Deadlock through Steam, or asks once.
 
 - Drop `.vpk`, `.zip`, `.7z` or `.rar` files on the window, or install from Browse.
 - Higher in the list wins when two mods change the same files.
@@ -31,6 +31,8 @@ cargo build --release
 
 From Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs mingw-w64).
 `cargo test` runs the core tests.
+
+To release, raise the version in `Cargo.toml` and describe it in `CHANGES.md`. Once that is on `main` and the tests pass, GitHub publishes it.
 
 `src/stock.bin` lists the settings Valve has shipped, used to spot custom `gameinfo.gi` files. `examples/stock.rs` rebuilds it.
 
