@@ -1,5 +1,11 @@
 # Changes
 
+## 1.3.0
+
+- RAR files aren't supported anymore, because the library that opened them had known security holes. Extract them and add the `.vpk` inside.
+- DMM asks before looking up the names of mods you already had.
+- You can name those mods yourself, without moving their files.
+
 ## 1.2.1
 
 - Small file sizes show in KB instead of "0.0 MB".

@@ -315,6 +315,13 @@ impl App {
                 self.hit_in(b, view, act(move |a| a.add_unknown(n)));
                 end = b.x - self.p(10);
             }
+            let label = if self.survey.unknown[n].known.is_some() { "Rename" } else { "Name" };
+            let w = self.text_width("Rename");
+            let b = R::new(end - w, cy - bh / 2, w, bh);
+            let color = if self.hover(b) { th().text } else { th().dim };
+            self.canvas.text(b, label, Font::Small, color, Align::Center);
+            self.hit_in(b, view, act(move |a| a.name_one(n)));
+            end = b.x - self.p(6);
             self.canvas.text(R::new(end - self.p(50), r.y, self.p(50), row), pak, Font::Small, th().dim, Align::Right);
             end -= self.p(60);
             let nx = r.x + pad + self.p(42);

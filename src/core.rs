@@ -218,6 +218,7 @@ impl Core {
         if core.state.profiles.is_empty() {
             core.state.profiles.push(Profile { name: "Default".into(), ..Default::default() });
         }
+        core.state.asked |= core.state.lookups >= 3;
         core.state.active = core.state.active.min(core.state.profiles.len() - 1);
         Ok((core, warning))
     }
@@ -738,7 +739,8 @@ impl Core {
             let main = files.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none()).cloned();
             let inside = main.as_ref().map(|m| self.entries_of(m)).unwrap_or_default();
             let paths: Vec<String> = inside.iter().map(|f| f.0.clone()).collect();
-            let print = print(&inside);
+            // Damaged files have no contents to tell them apart by.
+            let print = if inside.is_empty() { hash(&format!("{pak} {}", main.as_ref().and_then(|m| fs::metadata(m).ok()).map_or(0, |m| m.len()))) } else { print(&inside) };
             Unknown {
                 known: self.state.known.get(&print).cloned(),
                 print,
@@ -752,10 +754,28 @@ impl Core {
         }).collect()
     }
 
-    /// Keeps what a lookup found. It isn't done again once `finished`.
-    pub fn learn(&mut self, found: Vec<(String, Known)>, finished: bool) -> Result<()> {
-        self.state.known.extend(found);
-        self.state.lookups = if finished { LOOKUPS } else { self.state.lookups.saturating_add(1) };
+    /// Keeps what a lookup found. Names given meanwhile stay.
+    pub fn learn(&mut self, found: Vec<(String, Known)>) -> Result<()> {
+        for (print, k) in found {
+            self.state.known.entry(print).or_insert(k);
+        }
+        self.save()
+    }
+
+    /// Names a mod in the game folder. Only the name is saved; its files stay
+    /// as they are.
+    pub fn name_unknown(&mut self, print: &str, name: &str) -> Result<()> {
+        let name: String = name.trim().chars().take(120).collect();
+        if name.is_empty() {
+            return Ok(());
+        }
+        self.state.known.entry(print.to_string()).or_default().name = name;
+        self.save()
+    }
+
+    /// The question about mods that were there before has been answered.
+    pub fn settle(&mut self) -> Result<()> {
+        self.state.asked = true;
         self.save()
     }
 
@@ -972,7 +992,7 @@ impl Core {
                                 None => format!("{} ({base})", heroes::describe(&paths)),
                             },
                         };
-                        let id = self.add(staged, Some(label), None, known.as_ref().map(|k| k.gb.clone()), false)?;
+                        let id = self.add(staged, Some(label), None, known.as_ref().and_then(|k| k.gb.clone()), false)?;
                         if let (Some(m), Some(k)) = (self.state.mods.get_mut(&id), known) {
                             m.about = k.about;
                         }

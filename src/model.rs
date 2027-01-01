@@ -24,9 +24,12 @@ pub struct State {
     /// Hash of the gameinfo.gi written for the active config.
     pub config_hash: String,
     pub offered_import: bool,
-    /// Mods found for files that were in the game before, by fingerprint.
+    /// Names of files that were in the game before, by fingerprint.
     pub known: BTreeMap<String, Known>,
-    /// Times those files were looked up; no more once it reaches `LOOKUPS`.
+    /// The player has said what to do about those files, or there were none.
+    pub asked: bool,
+    /// How versions before 1.3 noted the same, by reaching 3.
+    #[serde(skip_serializing)]
     pub lookups: u8,
     pub settings: Settings,
 }
@@ -41,16 +44,14 @@ pub struct Settings {
     pub detailed: bool,
 }
 
-/// One answer is enough, and a server that is down gets a few chances.
-pub const LOOKUPS: u8 = 3;
-
 /// What a file in the game folder turned out to be.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 #[serde(default)]
 pub struct Known {
     pub name: String,
     pub about: String,
-    pub gb: Source,
+    /// Only if a lookup found it; a name typed by hand has none.
+    pub gb: Option<Source>,
 }
 
 /// Where a new mod goes.

@@ -237,6 +237,13 @@ pub struct File {
     pub flagged: bool,
 }
 
+impl File {
+    /// An archive this app won't open.
+    pub fn is_rar(&self) -> bool {
+        self.name.trim().to_ascii_lowercase().ends_with(".rar")
+    }
+}
+
 fn files(v: &Value) -> Vec<File> {
     let list = v.get("_aFiles");
     // Sometimes an array, sometimes an object keyed by id.

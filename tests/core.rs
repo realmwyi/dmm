@@ -71,17 +71,101 @@ fn paks(dir: &Path) -> Vec<String> {
 #[test]
 fn all_formats_extract_only_vpk() {
     let s = Sandbox::new("formats");
-    for f in ["mod.7z", "mod.rar"] {
-        let out = s.root.join(f);
-        let got = archive::extract(&Path::new("tests/data").join(f), &out, Want::Vpk).unwrap();
-        assert_eq!(got.len(), 1, "{f}");
-        assert_eq!(paks(&out), ["pak01_dir.vpk"], "{f}: nothing but the vpk");
-        assert_eq!(vpk::list(&got[0].file).unwrap(), ["models/heroes_staging/haze/haze.vmdl_c"]);
-    }
+    let out = s.root.join("mod.7z");
+    let got = archive::extract(Path::new("tests/data/mod.7z"), &out, Want::Vpk).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(paks(&out), ["pak01_dir.vpk"], "nothing but the vpk");
+    assert_eq!(vpk::list(&got[0].file).unwrap(), ["models/heroes_staging/haze/haze.vmdl_c"]);
     let z = s.zip("m.zip", &[("x/y.vpk", vpk::build(&["a/b.txt"])), ("run.bat", b"del".to_vec())]);
     let out = s.root.join("z");
     assert_eq!(archive::extract(&z, &out, Want::Vpk).unwrap().len(), 1);
     assert_eq!(paks(&out), ["y.vpk"]);
+}
+
+#[test]
+fn rar_files_are_refused_whatever_they_are_called() {
+    let s = Sandbox::new("rar");
+    for name in ["mod.rar", "mod.zip", "mod.7z", "pak01_dir.vpk", "gameinfo.gi"] {
+        let p = s.root.join("src").join(name);
+        fs::copy("tests/data/mod.rar", &p).unwrap();
+        let out = s.root.join("out");
+        let e = archive::extract(&p, &out, Want::Vpk).err().unwrap();
+        assert_eq!(e, "RAR files aren't supported. Extract it and add the .vpk inside.", "{name}");
+        let e = archive::extract(&p, &out, Want::GameInfo).err().unwrap();
+        assert!(e.contains("RAR files aren't supported") && e.contains("gameinfo.gi"), "{name}: {e}");
+        assert!(stage(&s.root.join("data"), &p).is_err());
+        assert!(paks(&out).is_empty(), "{name}: nothing written");
+    }
+    let file = |name: &str| gamebanana::File { name: name.into(), ..Default::default() };
+    assert!(file("Skin.RAR").is_rar() && file("a.part1.rar").is_rar());
+    assert!(!file("rar.zip").is_rar());
+}
+
+#[test]
+fn hand_typed_names_only_save_a_name() {
+    let s = Sandbox::new("names");
+    fs::create_dir_all(s.addons()).unwrap();
+    for (n, path) in [("pak03_dir.vpk", "sounds/a.vsnd_c"), ("pak04_dir.vpk", "sounds/b.vsnd_c")] {
+        fs::write(s.addons().join(n), vpk::build(&[path])).unwrap();
+    }
+    fs::write(s.addons().join("pak05_dir.vpk"), "junk").unwrap();
+    fs::write(s.addons().join("pak06_dir.vpk"), "other").unwrap();
+    let mut c = s.core();
+    c.check_game().unwrap();
+    let game = || {
+        let mut all = Vec::new();
+        snapshot(&s.game(), &mut all);
+        all
+    };
+    let before = game();
+    let found = c.survey().unknown;
+    c.name_unknown(&found[0].print, "  Loud bells ").unwrap();
+    c.name_unknown(&found[1].print, "   ").unwrap();
+    c.name_unknown(&found[2].print, "Broken").unwrap();
+    c.settle().unwrap();
+    assert!(before == game(), "the game files stay as they were");
+    assert!(c.state.mods.is_empty() && !c.data.join("moved").exists());
+
+    // After a restart.
+    let mut c = s.core();
+    assert!(c.state.asked);
+    let names = |c: &mut Core| c.survey().unknown.iter().map(|u| u.known.as_ref().map(|k| (k.name.clone(), k.gb.is_some()))).collect::<Vec<_>>();
+    assert_eq!(names(&mut c), [Some(("Loud bells".into(), false)), None, Some(("Broken".into(), false)), None]);
+    // A lookup doesn't replace it, and renaming a found mod keeps its page.
+    let gb = Some(dmm::model::Source { kind: "Mod".into(), id: 9, ..Default::default() });
+    let other = dmm::model::Known { name: "Page".into(), about: String::new(), gb };
+    c.learn(vec![(found[0].print.clone(), other.clone()), (found[1].print.clone(), other)]).unwrap();
+    c.name_unknown(&found[1].print, "Mine").unwrap();
+    assert_eq!(names(&mut c)[..2], [Some(("Loud bells".into(), false)), Some(("Mine".into(), true))]);
+    assert!(before == game());
+
+    // Added later, it keeps the name and gets no page.
+    c.take_over().unwrap();
+    let m = c.state.mods.values().find(|m| m.name == "Loud bells").unwrap();
+    assert!(m.gb.is_none());
+    assert_eq!(c.state.mods.values().find(|m| m.name == "Mine").unwrap().gb.as_ref().unwrap().id, 9);
+}
+
+#[test]
+fn settings_from_older_versions_still_load() {
+    let s = Sandbox::new("oldstate");
+    let data = s.root.join("data");
+    let load = |text: &str| {
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("state.json"), text).unwrap();
+        let (c, warning) = Core::load(&data, || false).unwrap();
+        assert_eq!(warning, None);
+        c
+    };
+    // 1.2: every name had a page, and the lookup was done or not.
+    let c = load(r#"{"lookups":3,"known":{"abc":{"name":"Bell","about":"Ding","gb":{"kind":"Mod","id":5,"file_id":6,"file_name":"a.zip","file_date":7}}}}"#);
+    assert!(c.state.asked);
+    assert_eq!(c.state.known["abc"].gb.as_ref().unwrap().file_id, 6);
+    c.save().unwrap();
+    assert!(Core::load(&data, || false).unwrap().0.state.asked);
+    assert!(!load(r#"{"lookups":1}"#).state.asked, "an unfinished lookup isn't consent");
+    // 1.1 and before knew nothing of it.
+    assert!(!load("{}").state.asked);
 }
 
 #[test]
@@ -827,16 +911,13 @@ fn identified_mods_are_added_with_their_page() {
     let mut c = s.core();
     c.check_game().unwrap();
     let print = c.survey().unknown[0].print.clone();
-    c.learn(Vec::new(), false).unwrap();
-    assert_eq!(c.state.lookups, 1, "no answer: another try next time");
-    let known = model::Known { name: "Bell".into(), about: "Ding".into(), gb: model::Source { kind: "Sound".into(), id: 77, ..Default::default() } };
-    c.learn(vec![(print, known.clone())], true).unwrap();
-    assert_eq!(c.state.lookups, model::LOOKUPS);
+    let known = model::Known { name: "Bell".into(), about: "Ding".into(), gb: Some(model::Source { kind: "Sound".into(), id: 77, ..Default::default() }) };
+    c.learn(vec![(print, known.clone())]).unwrap();
     let v = c.survey();
     assert_eq!((v.unknown[0].known.as_ref(), v.unknown[1].known.as_ref()), (Some(&known), None));
     c.take_over().unwrap();
     let m = c.state.mods.values().find(|m| m.name == "Bell").unwrap();
-    assert_eq!((m.about.as_str(), m.gb.as_ref()), ("Ding", Some(&known.gb)));
+    assert_eq!((m.about.as_str(), m.gb.as_ref()), ("Ding", known.gb.as_ref()));
     assert!(c.state.mods.values().any(|m| m.name == "Sounds (pak02)" && m.gb.is_none()));
 }
 

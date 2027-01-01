@@ -141,6 +141,8 @@ fn work(data: &Path, dir: &Path, file: &gb::File, config: bool, wish: &AtomicU8,
     }
 }
 
+pub const NO_RAR: &str = "It's a RAR file, which isn't supported. Download it from GameBanana yourself, extract it and add the file inside";
+
 impl App {
     fn download_mut(&mut self, id: u32) -> Option<&mut Download> {
         self.downloads.iter_mut().find(|d| d.id == id)
@@ -153,6 +155,8 @@ impl App {
             Some("GameBanana's virus scan flagged this file")
         } else if file.md5.is_empty() {
             Some("GameBanana has no checksum for this file, so it can't be checked")
+        } else if file.is_rar() {
+            Some(NO_RAR)
         } else {
             None
         };

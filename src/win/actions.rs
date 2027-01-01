@@ -1,9 +1,9 @@
 //! What the buttons do.
 use super::downloads::{Got, CANCELLED};
-use super::{act, img, net, sys, window_text, Act, App, Detail, Menu, Tab};
-use dmm::core::{stage, Core, Staged};
+use super::{act, img, net, sys, window_text, Act, App, Detail, Dialog, Menu, Tab};
+use dmm::core::{stage, Core, Staged, Unknown};
 use dmm::gamebanana as gb;
-use dmm::model::{Known, Place, Settings, Source, LOOKUPS};
+use dmm::model::{Known, Place, Settings, Source};
 use dmm::{heroes, import, lookup, share, steam};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -25,14 +25,20 @@ fn skin_of(item: &gb::Item, staged: &Staged) -> Option<&'static str> {
 fn file_label(f: &gb::File) -> String {
     let note = if f.note.is_empty() { String::new() } else { format!(" · {}", f.note) };
     let name: String = format!("{}{note}", f.name).chars().take(60).collect();
-    format!("{name} ({})", dmm::util::size(f.size))
+    let unusable = if f.is_rar() { ", not supported" } else { "" };
+    format!("{name} ({}{unusable})", dmm::util::size(f.size))
+}
+
+/// The file name, size and guess for a mod from before.
+fn describe(u: &Unknown) -> String {
+    let file = u.main.as_ref().and_then(|m| m.file_name()).map_or(u.pak.clone(), |n| n.to_string_lossy().into_owned());
+    format!("{file}, {}\nLooks like: {}", dmm::util::size(u.size), u.guess)
 }
 
 fn newest(files: &[gb::File]) -> u64 {
     files.iter().map(|f| f.date).max().unwrap_or(0)
 }
 
-/// What to put under a mod's name.
 /// Fills in a found mod from its GameBanana page.
 fn known(api: &str, f: lookup::Found) -> Known {
     let page = net::json(&gb::profile_url(api, f.kind, f.id)).and_then(|v| gb::parse_page(f.kind, &v)).ok();
@@ -47,9 +53,10 @@ fn known(api: &str, f: lookup::Found) -> Known {
     };
     let name = page.as_ref().map(|p| p.item.name.clone()).filter(|n| !n.is_empty()).unwrap_or(f.name);
     let name = if name.is_empty() { format!("{} {}", f.kind, f.id) } else { name.chars().take(120).collect() };
-    Known { name, about: page.as_ref().map(about).unwrap_or_default(), gb }
+    Known { name, about: page.as_ref().map(about).unwrap_or_default(), gb: Some(gb) }
 }
 
+/// What to put under a mod's name.
 fn about(page: &gb::Page) -> String {
     gb::blurb(if page.summary.trim().is_empty() { &page.body } else { &page.summary })
 }
@@ -97,7 +104,7 @@ impl App {
                             a.confirm("Deadlock wasn't found. Choose its folder?", "Choose", |a| a.choose_game());
                         } else if offer {
                             // The import knows its own mods.
-                            a.looked = true;
+                            a.asked = true;
                             a.confirm("Import your Deadlock Mod Manager library?", "Import", |a| a.import_dmm());
                         }
                     }
@@ -125,24 +132,45 @@ impl App {
                 // Shown quietly: it retries on the next focus and before Play.
                 Err(e) => a.status = e,
             }
-            a.identify();
+            a.offer_names();
         });
     }
 
-    /// Finds the names of mods that were in the game before this app. Happens
-    /// on the first run only, or the next ones if the server didn't answer.
-    fn identify(&mut self) {
-        if self.looked || self.core.state.lookups >= LOOKUPS || self.core.game().is_err() {
+    /// On the first run, asks what to do about mods that were in the game
+    /// before this app. Nothing is sent unless the player picks the lookup.
+    fn offer_names(&mut self) {
+        if self.asked || self.core.state.asked || self.core.game().is_err() {
             return;
         }
-        self.looked = true;
-        let files: Vec<(String, PathBuf)> = self.survey.unknown.iter().filter(|u| u.changes > 0 && u.known.is_none()).filter_map(|u| Some((u.print.clone(), u.main.clone()?))).collect();
-        if files.is_empty() {
-            return self.edit(|c| c.learn(Vec::new(), true));
+        self.asked = true;
+        if self.nameless().is_empty() {
+            return self.edit(|c| c.settle());
         }
+        // Closing it decides nothing, so it comes up again on the next start.
+        self.choose_names("Found mods you already had installed. Want DMM to look up their names online, or name them yourself? Your mods will keep working either way.", "Look up names");
+    }
+
+    fn choose_names(&mut self, text: &str, look_up: &str) {
+        let buttons = vec![
+            (look_up.to_string(), act(|a| a.look_up_names())),
+            ("Name them myself".into(), act(|a| a.name_by_hand())),
+            ("No thanks".into(), act(|a| a.edit(|c| c.settle()))),
+        ];
+        self.show(Dialog { text: text.into(), input: None, buttons, careful: true });
+    }
+
+    /// Working mods from before that have no name yet, each once.
+    fn nameless(&self) -> Vec<Unknown> {
+        let mut seen = std::collections::HashSet::new();
+        self.survey.unknown.iter().filter(|u| u.changes > 0 && u.known.is_none() && seen.insert(u.print.clone())).cloned().collect()
+    }
+
+    /// The only place that sends anything about the player's mods.
+    fn look_up_names(&mut self) {
+        let files: Vec<(String, PathBuf)> = self.nameless().into_iter().filter_map(|u| Some((u.print, u.main?))).collect();
         let api = self.api.clone();
         let url = std::env::var("DMM_LOOKUP").ok().filter(|u| u.starts_with("http://127.0.0.1:")).unwrap_or_else(|| lookup::URL.into());
-        self.task("Identifying mods on deadlockmods.app", move |_| {
+        self.task("Looking up names", move |_| {
             let (mut found, mut finished) = (Vec::new(), true);
             for (print, file) in files {
                 // A file that can't be read stays unknown.
@@ -159,10 +187,57 @@ impl App {
             let found: Vec<_> = found.into_iter().map(|(print, f)| (print, known(&api, f))).collect();
             (found, finished)
         }, |a, (found, finished)| {
-            if !found.is_empty() {
-                a.status = format!("Mods identified: {}", found.len());
-            }
-            a.edit(move |c| c.learn(found, finished));
+            let count = found.len();
+            a.change(move |c| {
+                c.learn(found)?;
+                if finished { c.settle() } else { Ok(()) }
+            }, move |a, r| {
+                if let Err(e) = r {
+                    return a.alert(&e);
+                }
+                if count > 0 {
+                    a.status = format!("Names found: {count}");
+                }
+                let left = a.nameless().len();
+                if left == 0 {
+                    return;
+                }
+                if !finished {
+                    return a.choose_names("Couldn't look up all the names. Check your internet connection.", "Try again");
+                }
+                let buttons = vec![("Name them myself".into(), act(|a| a.name_by_hand())), ("No thanks".into(), act(|_| {}))];
+                a.show(Dialog { text: format!("Names found: {count}. Not recognized: {left}. Want to name those yourself?"), input: None, buttons, careful: false });
+            });
+        });
+    }
+
+    fn name_by_hand(&mut self) {
+        self.edit(|c| c.settle());
+        self.name_next(Rc::new(self.nameless()), 0);
+    }
+
+    /// Asks for one name after another, until the end or "Stop".
+    fn name_next(&mut self, list: Rc<Vec<Unknown>>, at: usize) {
+        let Some(u) = list.get(at) else { return };
+        let text = format!("Mod {} of {}\n{}", at + 1, list.len(), describe(u));
+        let (print, rest) = (u.print.clone(), list.clone());
+        let save = act(move |a: &mut App| {
+            let (print, name) = (print.clone(), window_text(a.input));
+            a.edit(move |c| c.name_unknown(&print, &name));
+            a.name_next(rest.clone(), at + 1);
+        });
+        let rest = list.clone();
+        let buttons = vec![("Save".into(), save), ("Skip".into(), act(move |a| a.name_next(rest.clone(), at + 1))), ("Stop".into(), act(|_| {}))];
+        self.show(Dialog { text, input: Some(u.guess.clone()), buttons, careful: false });
+    }
+
+    /// Names or renames one mod from the list, without touching its files.
+    pub fn name_one(&mut self, n: usize) {
+        let Some(u) = self.survey.unknown.get(n).cloned() else { return };
+        let old = u.known.as_ref().map_or(u.guess.clone(), |k| k.name.clone());
+        self.ask(&describe(&u), &old, "Save", move |a, name| {
+            let print = u.print.clone();
+            a.edit(move |c| c.name_unknown(&print, &name));
         });
     }
 
@@ -243,13 +318,14 @@ impl App {
     pub fn explain_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n) else { return };
         let who = if self.survey.managed { "Another mod manager put it there." } else { "It was there before, or was added by hand." };
-        let text = format!("{}_dir.vpk isn't from this app. {who}\n{}\nGame files it changes: {}\nSize: {}", u.pak, u.known.as_ref().map_or(format!("Looks like: {}", u.guess), |k| format!("On GameBanana: {}", k.name)), u.changes, dmm::util::size(u.size));
+        let page = u.known.as_ref().filter(|k| k.gb.is_some()).map_or(String::new(), |k| format!("\nOn GameBanana: {}", k.name));
+        let text = format!("{}{page}\nGame files it changes: {}\n{who}", describe(u), u.changes);
         self.alert(&text);
     }
 
     pub fn add_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n).cloned() else { return };
-        self.ask("Name this mod", &u.known.as_ref().map_or(format!("{} ({})", u.guess, u.pak), |k| k.name.clone()), "Add", move |a, name| {
+        self.ask("Move this mod into the library? A backup is kept. Its name:", &u.known.as_ref().map_or(format!("{} ({})", u.guess, u.pak), |k| k.name.clone()), "Add", move |a, name| {
             let files = u.files.clone();
             a.change(move |c| c.adopt(files, false, Some(&name)), |a, r| match r {
                 Ok(t) if !t.skipped.is_empty() => a.alert(&format!("Couldn't add {}", lines(&t.skipped))),
@@ -396,7 +472,7 @@ impl App {
 
     pub fn add_files(&mut self) {
         let hwnd = self.hwnd as isize;
-        let filter = if self.tab == Tab::Perf { "Configs\0*.gi;*.zip;*.7z;*.rar\0" } else { "Mods\0*.vpk;*.zip;*.7z;*.rar\0" };
+        let filter = if self.tab == Tab::Perf { "Configs\0*.gi;*.zip;*.7z\0" } else { "Mods\0*.vpk;*.zip;*.7z\0" };
         self.later(move || {
             let files = sys::pick_files(hwnd as _, filter);
             super::with(|a| files.into_iter().for_each(|f| a.open_file(f)));
@@ -873,6 +949,7 @@ impl App {
                 match r {
                     Err(e) => a.alert(&e),
                     Ok(page) if page.files.is_empty() => a.alert("This mod has no downloadable files"),
+                    Ok(page) if page.files.iter().all(gb::File::is_rar) => a.only_rar("This only comes as a RAR file, which isn't supported.", &page.item.kind, page.item.id),
                     Ok(page) if configs && gb::is_old(page.item.updated, dmm::util::now()) => {
                         let old = gb::age(page.item.updated, dmm::util::now());
                         a.confirm(&format!("This config was last updated {old} ago and may not fit the current game. Add it?"), "Add", move |a| a.pick_file(page.clone(), configs, place.clone()));
@@ -881,6 +958,14 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Says so before anything is downloaded, with the way around it.
+    fn only_rar(&mut self, what: &str, kind: &str, id: u64) {
+        let url = gb::page_url(kind, id);
+        self.confirm(&format!("{what} Download it from GameBanana yourself, extract it and add the file inside."), "Open page", move |_| {
+            sys::open(&url);
+        });
     }
 
     fn pick_file(&mut self, page: gb::Page, config: bool, place: Place) {
@@ -1037,6 +1122,9 @@ impl App {
     fn offer_update(&mut self, id: String, file: gb::File) {
         let Some(m) = self.core.state.mods.get(&id) else { return };
         let (Some(g), name) = (m.gb.clone(), m.name.clone()) else { return };
+        if file.is_rar() {
+            return self.only_rar("This update is a RAR file, which isn't supported.", &g.kind, g.id);
+        }
         let url = gb::updates_url(&self.api, &g.kind, g.id);
         self.task("Getting patch notes", move |_| net::json(&url).map(|v| gb::parse_notes(&v, g.file_date)), move |a, r| {
             let notes = match r {
@@ -1118,7 +1206,7 @@ impl App {
 
     /// Updates with one clear new file. The others need the player to choose.
     pub fn clear_updates(&self) -> Vec<(String, Source, gb::File)> {
-        self.updates.iter().filter(|(id, f)| f.len() == 1 && !self.pending.contains(*id)).filter_map(|(id, f)| Some((id.clone(), self.core.state.mods.get(id)?.gb.clone()?, f[0].clone()))).collect()
+        self.updates.iter().filter(|(id, f)| f.len() == 1 && !f[0].is_rar() && !self.pending.contains(*id)).filter_map(|(id, f)| Some((id.clone(), self.core.state.mods.get(id)?.gb.clone()?, f[0].clone()))).collect()
     }
 
     pub fn update_all(&mut self) {

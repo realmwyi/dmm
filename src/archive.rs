@@ -1,4 +1,4 @@
-//! Pulls wanted files out of .vpk, .zip, .7z and .rar. Nothing else is written,
+//! Pulls wanted files out of .vpk, .zip and .7z. Nothing else is written,
 //! and nothing extracted is ever run.
 use crate::{util, Result};
 use std::fs::{self, File};
@@ -25,6 +25,14 @@ impl Want {
             Want::GameInfo => name == "gameinfo.gi",
         }
     }
+}
+
+fn no_rar(want: Want) -> String {
+    let inside = match want {
+        Want::Vpk => ".vpk",
+        Want::GameInfo => "gameinfo.gi",
+    };
+    format!("RAR files aren't supported. Extract it and add the {inside} inside.")
 }
 
 pub struct Extracted {
@@ -93,7 +101,8 @@ pub fn extract(src: &Path, dest: &Path, want: Want) -> Result<Vec<Extracted>> {
     } else if magic.starts_with(b"7z\xbc\xaf\x27\x1c") {
         seven(src, &mut sink, want)?;
     } else if magic.starts_with(b"Rar!") {
-        rar(src, &mut sink, want)?;
+        // Whatever it is called: the library that reads these has security holes.
+        return Err(no_rar(want));
     } else if want.matches(&name) || (want == Want::GameInfo && name.to_ascii_lowercase().ends_with(".gi")) {
         // A config picked directly may be renamed, such as "lowspec.gi".
         // A bare .vpk or gameinfo.gi.
@@ -113,7 +122,7 @@ pub fn extract(src: &Path, dest: &Path, want: Want) -> Result<Vec<Extracted>> {
             Want::Vpk => ".vpk",
             Want::GameInfo => ".gi",
         };
-        return Err(format!("{name} isn't a {wanted}, .zip, .7z or .rar file"));
+        return Err(format!("{name} isn't a {wanted}, .zip or .7z file"));
     }
     if sink.out.is_empty() {
         let kind = match want {
@@ -178,36 +187,4 @@ fn seven(src: &Path, sink: &mut Sink, want: Want) -> Result<()> {
     })
     .map_err(bad)?;
     failure.map_or(Ok(()), Err)
-}
-
-fn rar(src: &Path, sink: &mut Sink, want: Want) -> Result<()> {
-    use unrar::Archive;
-    let bad = |e: unrar::error::UnrarError| format!("Couldn't unpack rar: {e}");
-    for entry in Archive::new(src).open_for_listing().map_err(bad)? {
-        util::check_entry_path(&entry.map_err(bad)?.filename.to_string_lossy())?;
-    }
-    let mut cursor = Archive::new(src).open_for_processing().map_err(bad)?;
-    let mut count = 0;
-    while let Some(head) = cursor.read_header().map_err(bad)? {
-        let entry = head.entry();
-        let inner = entry.filename.to_string_lossy().into_owned();
-        count += 1;
-        if count > MAX_ENTRIES {
-            return Err("Archive has too many files".into());
-        }
-        cursor = if entry.is_file() && want.matches(&inner) {
-            sink.total += entry.unpacked_size;
-            if sink.total > MAX_TOTAL {
-                return Err("Archive unpacks to more than 6 GB".into());
-            }
-            // Always to a name we chose, never the one in the archive.
-            let path = sink.next_path(&inner);
-            let next = head.extract_to(&path).map_err(bad)?;
-            sink.done(&inner, path);
-            next
-        } else {
-            head.skip().map_err(bad)?
-        };
-    }
-    Ok(())
 }

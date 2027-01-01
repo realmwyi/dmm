@@ -65,6 +65,8 @@ pub struct Dialog {
     pub input: Option<String>,
     /// The first is the main one, triggered by Enter.
     pub buttons: Vec<(String, Act)>,
+    /// Enter does nothing, so it can't be agreed to by accident.
+    pub careful: bool,
 }
 
 pub struct Detail {
@@ -105,8 +107,8 @@ pub struct App {
     pub hwnd: HWND,
     pub canvas: Canvas,
     pub api: String,
-    /// Files that were there before have had their lookup this run.
-    pub looked: bool,
+    /// The question about mods that were there before came up this run.
+    pub asked: bool,
     pub tab: Tab,
     pub hits: Vec<(R, Act)>,
     /// Rows that can be dragged or right-clicked: (area, mod id, load position).
@@ -173,7 +175,7 @@ impl App {
         self.later.push(Box::new(f));
     }
 
-    fn show(&mut self, d: Dialog) {
+    pub fn show(&mut self, d: Dialog) {
         self.dialogs.push_back(d);
         self.next_dialog();
     }
@@ -189,6 +191,10 @@ impl App {
                     SetWindowTextW(self.input, wide(text).as_ptr());
                     // EM_SETSEL: select the old text so typing replaces it.
                     SendMessageW(self.input, 0x00B1, 0, -1);
+                    // Already on screen when one question follows another.
+                    if IsWindowVisible(self.input) != 0 {
+                        SetFocus(self.input);
+                    }
                 }
             }
         }
@@ -196,11 +202,11 @@ impl App {
     }
 
     pub fn alert(&mut self, text: &str) {
-        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![("OK".into(), act(|_| {}))] });
+        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![("OK".into(), act(|_| {}))], careful: false });
     }
 
     pub fn confirm(&mut self, text: &str, yes: &str, f: impl Fn(&mut App) + 'static) {
-        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![(yes.to_string(), act(f)), ("Cancel".into(), act(|_| {}))] });
+        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![(yes.to_string(), act(f)), ("Cancel".into(), act(|_| {}))], careful: false });
     }
 
     pub fn ask(&mut self, text: &str, initial: &str, yes: &str, f: impl Fn(&mut App, String) + 'static) {
@@ -208,7 +214,7 @@ impl App {
             let text = window_text(a.input);
             f(a, text);
         });
-        self.show(Dialog { text: text.to_string(), input: Some(initial.to_string()), buttons: vec![(yes.to_string(), ok), ("Cancel".into(), act(|_| {}))] });
+        self.show(Dialog { text: text.to_string(), input: Some(initial.to_string()), buttons: vec![(yes.to_string(), ok), ("Cancel".into(), act(|_| {}))], careful: false });
     }
 
     pub fn press(&mut self, button: usize) {
@@ -423,7 +429,7 @@ pub fn run() {
             hwnd,
             canvas,
             api,
-            looked: false,
+            asked: false,
             tab: Tab::Mods,
             hits: Vec::new(),
             rows: Vec::new(),
@@ -496,7 +502,9 @@ impl App {
                 self.browse.detail = None;
             }
         } else if vk == VK_RETURN && self.dialog.is_some() {
-            self.press(0);
+            if !self.dialog.as_ref().is_some_and(|d| d.careful) {
+                self.press(0);
+            }
         } else if vk == VK_RETURN && self.tab == Tab::Browse && unsafe { GetFocus() } == self.search {
             unsafe { KillTimer(self.hwnd, TIMER_SEARCH) };
             self.search_store();
