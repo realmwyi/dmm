@@ -49,3 +49,15 @@ pub fn find_game(steam: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The settings Deadlock reads at the start, in the folder Steam Cloud keeps in
+/// step. `account` is who is signed in; if nobody is, who played last.
+pub fn settings_file(roots: &[PathBuf], account: Option<u32>) -> Option<PathBuf> {
+    let file = |user: PathBuf| Some(user.join(APP_ID.to_string()).join("remote/cfg").join(SETTINGS)).filter(|f| f.is_file());
+    if let Some(id) = account {
+        return roots.iter().find_map(|r| file(r.join("userdata").join(id.to_string())));
+    }
+    let users = roots.iter().filter_map(|r| std::fs::read_dir(r.join("userdata")).ok()).flatten().flatten();
+    users.filter_map(|u| file(u.path())).max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())
+}
+
+pub const SETTINGS: &str = "citadel_hero_settings.lst";

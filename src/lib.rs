@@ -2,6 +2,7 @@
 pub mod archive;
 pub mod core;
 pub mod crash;
+pub mod crosshair;
 pub mod gamebanana;
 pub mod gameinfo;
 pub mod heroes;

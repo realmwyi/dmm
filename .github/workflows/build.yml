@@ -24,18 +24,27 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      # A separate folder, so the crashable build can't be mistaken for the real one.
-      - run: cargo test --release --features crash-test --target-dir target/crash
-      - run: cargo build --release --features crash-test --target-dir target/crash
+      # Libraries rarely change, so they're kept between builds.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-
       - run: cargo build --release
-      - run: ./ci/measure.ps1
-        shell: pwsh
-      - run: ./ci/crash.ps1
-        shell: pwsh
+      # Early, to try it while the checks run. Only a checked one is released.
       - uses: actions/upload-artifact@v4
         with:
           name: dmm
           path: target/release/dmm.exe
+      # A separate folder, so the crashable build can't be mistaken for the real one.
+      - run: cargo test --release --features crash-test --target-dir target/crash
+      - run: cargo build --release --features crash-test --target-dir target/crash
+      - run: ./ci/measure.ps1
+        shell: pwsh
+      - run: ./ci/crash.ps1
+        shell: pwsh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -63,10 +72,18 @@ jobs:
             echo "v$version is already released"
             exit 0
           fi
-          awk -v v="## $version" '$0 == v {on=1; next} /^## / {on=0} on' CHANGES.md > notes.md
+          # x.y.0 is stable. Anything else is a pre-release, unless its heading
+          # in CHANGES.md says "(stable)".
+          kind=--prerelease
+          case "$version" in *.0) kind=--latest ;; esac
+          if grep -qxF "## $version (stable)" CHANGES.md; then kind=--latest; fi
+          awk -v v="## $version" '$0 == v || $0 == v " (stable)" {on=1; next} /^## / {on=0} on' CHANGES.md > notes.md
           test -s notes.md || { echo "CHANGES.md has nothing about $version"; exit 1; }
-          gh release create "v$version" out/dmm.exe --target "$GITHUB_SHA" --title "DMM $version" --notes-file notes.md
-          # Only the newest stays, so nobody downloads an old one.
-          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -vxF "v$version" | while read -r old; do
-            gh release delete "$old" --yes --cleanup-tag
+          gh release create "v$version" out/dmm.exe --target "$GITHUB_SHA" --title "DMM $version" --notes-file notes.md "$kind"
+          # A stable release replaces everything. A pre-release only replaces
+          # older pre-releases, so the stable download stays.
+          old='.[]'
+          if [ "$kind" = --prerelease ]; then old='.[] | select(.isPrerelease)'; fi
+          gh release list --limit 100 --json tagName,isPrerelease --jq "$old | .tagName" | { grep -vxF "v$version" || true; } | while read -r tag; do
+            gh release delete "$tag" --yes --cleanup-tag
           done

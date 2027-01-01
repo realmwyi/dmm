@@ -168,6 +168,22 @@ impl Canvas {
         }
     }
 
+    /// Narrows drawing to part of the current area; returns that area.
+    pub fn clip_to(&mut self, r: R) -> R {
+        let old = self.clip;
+        let (x0, y0, x1, y1) = self.bounds(r);
+        self.clip(R::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)));
+        old
+    }
+
+    /// Lays one pixel of color over what's there.
+    pub fn dot(&mut self, x: i32, y: i32, color: u32, cover: f32) {
+        let c = self.clip;
+        if c.has(x, y) && x >= 0 && y >= 0 && x < self.w && y < self.h && !self.bits.is_null() {
+            unsafe { blend(&mut *self.bits.add((y * self.w + x) as usize), color, cover) };
+        }
+    }
+
     pub fn unclip(&mut self) {
         self.clip = R::new(0, 0, self.w, self.h);
         unsafe { SelectClipRgn(self.dc, null_mut()) };

@@ -12,11 +12,11 @@ const STATUS: i32 = 22;
 const ROW: i32 = 28;
 
 impl App {
-    fn p(&self, v: i32) -> i32 {
+    pub fn p(&self, v: i32) -> i32 {
         self.canvas.px(v)
     }
 
-    fn hover(&self, r: R) -> bool {
+    pub fn hover(&self, r: R) -> bool {
         r.has(self.mouse.0, self.mouse.1) && self.menu.is_none() && self.drag.is_none()
     }
 
@@ -25,7 +25,7 @@ impl App {
     }
 
     /// Registers a click area only where it is visible inside the list.
-    fn hit_in(&mut self, r: R, view: R, f: Act) {
+    pub fn hit_in(&mut self, r: R, view: R, f: Act) {
         let y0 = r.y.max(view.y);
         let y1 = (r.y + r.h).min(view.y + view.h);
         if y1 > y0 {
@@ -33,11 +33,11 @@ impl App {
         }
     }
 
-    fn text_width(&self, s: &str) -> i32 {
+    pub fn text_width(&self, s: &str) -> i32 {
         self.canvas.width(s, Font::Normal) + self.p(20)
     }
 
-    fn button(&mut self, r: R, label: &str, primary: bool, f: Act) {
+    pub fn button(&mut self, r: R, label: &str, primary: bool, f: Act) {
         let hover = self.hover(r);
         let bg = match (primary, hover) {
             (true, false) => th().accent,
@@ -68,7 +68,7 @@ impl App {
         }
     }
 
-    fn dots(&mut self, r: R, view: R, f: Act) {
+    pub fn dots(&mut self, r: R, view: R, f: Act) {
         if self.hover(r) {
             let rad = self.p(4);
             self.canvas.round(r, rad, th().raised);
@@ -80,7 +80,7 @@ impl App {
         self.hit_in(r, view, f);
     }
 
-    fn switch(&mut self, x: i32, cy: i32, on: bool, view: R, f: Act) {
+    pub fn switch(&mut self, x: i32, cy: i32, on: bool, view: R, f: Act) {
         let (w, h) = (self.p(28), self.p(15));
         let r = R::new(x, cy - h / 2, w, h);
         self.canvas.round(r, h, if on { th().accent } else { th().off });
@@ -120,7 +120,7 @@ impl App {
         }
     }
 
-    fn empty(&mut self, view: R, text: &str, button: Option<(&str, Act)>) {
+    pub fn empty(&mut self, view: R, text: &str, button: Option<(&str, Act)>) {
         let y = view.y + view.h / 2 - self.p(30);
         self.canvas.text(R::new(view.x, y, view.w, self.p(20)), text, Font::Normal, th().dim, Align::Center);
         if let Some((label, f)) = button {
@@ -130,7 +130,7 @@ impl App {
     }
 
     /// Clamps the scroll position and draws a thin bar.
-    fn scrollbar(&mut self, view: R, content: i32) {
+    pub fn scrollbar(&mut self, view: R, content: i32) {
         self.max_scroll = (content - view.h).max(0);
         if self.scroll > self.max_scroll {
             self.scroll = self.max_scroll;
@@ -155,7 +155,7 @@ impl App {
         self.canvas.fill(R::new(0, 0, w, top), th().panel);
         self.canvas.fill(R::new(0, top - 1, w, 1), th().line);
         let mut x = self.p(6);
-        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Configs"), (Tab::Downloads, "Downloads")] {
+        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Configs"), (Tab::Aim, "Crosshair"), (Tab::Downloads, "Downloads")] {
             let count = if tab == Tab::Downloads { self.active_downloads() } else { 0 };
             let label = &if count > 0 { format!("{label} ({count})") } else { label.to_string() };
             let tw = self.text_width(label) + self.p(4);
@@ -193,6 +193,10 @@ impl App {
             Tab::Browse => self.paint_browse(body),
             Tab::Perf => {
                 self.paint_perf(body);
+                None
+            }
+            Tab::Aim => {
+                self.paint_aim(body);
                 None
             }
             Tab::Downloads => {

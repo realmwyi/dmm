@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "dmm"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "embed-resource",
  "image-webp",

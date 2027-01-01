@@ -1,5 +1,6 @@
 //! The window, its state and the message loop.
 mod actions;
+mod aim;
 mod crash;
 mod downloads;
 mod gfx;
@@ -8,6 +9,7 @@ mod net;
 mod sys;
 mod views;
 
+use dmm::crosshair::Look;
 use dmm::core::{Core, Survey};
 use dmm::gamebanana as gb;
 use gfx::{Canvas, R};
@@ -49,6 +51,7 @@ pub enum Tab {
     Heroes,
     Browse,
     Perf,
+    Aim,
     Downloads,
     Settings,
 }
@@ -103,8 +106,21 @@ pub struct Drag {
     pub moving: bool,
 }
 
+/// The crosshair being edited.
+pub struct Aim {
+    pub id: String,
+    pub look: Look,
+    /// Which backdrop it is shown on.
+    pub backdrop: usize,
+    /// The slider being dragged and its track.
+    pub slide: Option<(usize, R)>,
+    /// That heroes can have their own crosshair was said this run.
+    pub told: bool,
+}
+
 pub struct App {
     pub core: Core,
+    pub aim: Aim,
     pub hwnd: HWND,
     pub canvas: Canvas,
     pub api: String,
@@ -440,6 +456,7 @@ pub fn run() {
         let api = std::env::var("DMM_API").ok().filter(|a| a.starts_with("http://127.0.0.1")).unwrap_or_else(|| gb::API.to_string());
         let mut app = App {
             core,
+            aim: Aim { id: String::new(), look: Look::default(), backdrop: 0, slide: None, told: false },
             hwnd,
             canvas,
             api,
@@ -567,6 +584,9 @@ impl App {
 
     fn mouse_up(&mut self) {
         unsafe { ReleaseCapture() };
+        if self.aim.slide.take().is_some() {
+            self.keep_aim();
+        }
         let Some(d) = self.drag.take() else { return };
         if d.moving && window_text(self.search).is_empty() {
             if let Some((to, _)) = self.drop_target() {
@@ -614,7 +634,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let s = GetDpiForWindow(hwnd) as f32 / 96.0;
-            info.ptMinTrackSize = POINT { x: (640.0 * s) as i32, y: (420.0 * s) as i32 };
+            info.ptMinTrackSize = POINT { x: (720.0 * s) as i32, y: (420.0 * s) as i32 };
             Some(())
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => with(|a| a.mouse_down(x, y)),
@@ -631,7 +651,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let before = a.hits.iter().rposition(|h| h.0.has(a.mouse.0, a.mouse.1));
             let row = a.rows.iter().position(|r| r.0.has(a.mouse.0, a.mouse.1));
             a.mouse = (x, y);
-            if let Some(d) = &mut a.drag {
+            // Without the button the release went elsewhere.
+            if a.aim.slide.is_some() && wp & 1 == 0 {
+                a.mouse_up();
+            } else if a.aim.slide.is_some() {
+                a.slide_to(x);
+            } else if let Some(d) = &mut a.drag {
                 d.moving |= (y - d.from_y).abs() > 4;
                 a.redraw();
             } else if before != a.hits.iter().rposition(|h| h.0.has(x, y)) || row != a.rows.iter().position(|r| r.0.has(x, y)) {

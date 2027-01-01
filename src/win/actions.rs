@@ -88,6 +88,7 @@ impl App {
         let roots: Vec<PathBuf> = ["DMM_APPDATA", "LOCALAPPDATA", "APPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
         self.change(
             move |c| {
+                c.settings = sys::deadlock_settings();
                 if c.game().is_err() {
                     if let Some(game) = sys::steam_roots().iter().find_map(|r| steam::find_game(r)) {
                         c.set_game(&game)?;
@@ -499,7 +500,7 @@ impl App {
 
     // ---- library rows ----
 
-    fn open_menu(&mut self, items: Vec<(String, bool, Act)>) {
+    pub fn open_menu(&mut self, items: Vec<(String, bool, Act)>) {
         self.menu = Some(Menu { x: self.mouse.0, y: self.mouse.1, items });
         self.redraw();
     }

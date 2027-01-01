@@ -36,6 +36,13 @@ pub fn windows_version() -> String {
     format!("{name} {} (build {build})", get("DisplayVersion").unwrap_or_default()).replace("  ", " ")
 }
 
+/// Deadlock's settings for the Steam account signed in now.
+pub fn deadlock_settings() -> Option<PathBuf> {
+    let (mut id, mut size) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide("Software\\Valve\\Steam\\ActiveProcess").as_ptr(), wide("ActiveUser").as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut id as *mut u32).cast(), &mut size) };
+    dmm::steam::settings_file(&steam_roots(), Some(id).filter(|i| r == 0 && *i != 0))
+}
+
 pub fn steam_roots() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = [
         registry(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"),
@@ -124,6 +131,26 @@ pub fn set_clipboard(hwnd: HWND, text: &str) -> bool {
         };
         CloseClipboard();
         ok
+    }
+}
+
+pub fn clipboard(hwnd: HWND) -> String {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return String::new();
+        }
+        let mem = GetClipboardData(13);
+        let p = if mem.is_null() { std::ptr::null_mut() } else { GlobalLock(mem) as *const u16 as *mut u16 };
+        let mut out = String::new();
+        if !p.is_null() {
+            // No crosshair list is longer than this.
+            let n = (GlobalSize(mem) / 2).min(1 << 16);
+            let text = std::slice::from_raw_parts(p, n);
+            out = String::from_utf16_lossy(&text[..text.iter().position(|c| *c == 0).unwrap_or(n)]);
+            GlobalUnlock(mem);
+        }
+        CloseClipboard();
+        out
     }
 }
 

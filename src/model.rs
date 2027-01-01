@@ -23,6 +23,9 @@ pub struct State {
     pub config_on: Option<String>,
     /// Hash of the gameinfo.gi written for the active config.
     pub config_hash: String,
+    pub crosshairs: Vec<Crosshair>,
+    /// The code of the crosshair DMM last gave the game.
+    pub crosshair_on: String,
     pub offered_import: bool,
     /// Names of files that were in the game before, by fingerprint.
     pub known: BTreeMap<String, Known>,
@@ -134,6 +137,15 @@ pub struct Deployed {
     pub name: String,
     pub src: String,
     pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Crosshair {
+    pub id: String,
+    pub name: String,
+    /// The game's own share code for it.
+    pub code: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]

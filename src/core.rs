@@ -185,6 +185,8 @@ pub struct Unknown {
 pub struct Core {
     pub data: PathBuf,
     pub state: State,
+    /// Deadlock's settings in Steam's folder for whoever is signed in.
+    pub settings: Option<PathBuf>,
     probe: Probe,
     listing: HashMap<Stamp, Arc<Vec<(String, u32)>>>,
 }
@@ -194,6 +196,8 @@ pub struct Core {
 pub struct Survey {
     pub running: bool,
     pub conflicts: BTreeMap<String, Vec<Clash>>,
+    /// The crosshair the game has now.
+    pub crosshair: Option<crate::crosshair::Look>,
     pub unknown: Vec<Unknown>,
     /// Another mod manager looks after files in the game folder.
     pub managed: bool,
@@ -234,7 +238,7 @@ impl Core {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(&data.join("state.bak")).unwrap_or_default(),
             Err(e) => return Err(io("open", &path)(e)),
         };
-        let mut core = Core { data: data.to_path_buf(), state, probe, listing: HashMap::new() };
+        let mut core = Core { data: data.to_path_buf(), state, settings: None, probe, listing: HashMap::new() };
         if core.state.profiles.is_empty() {
             core.state.profiles.push(Profile { name: "Default".into(), ..Default::default() });
         }
@@ -729,6 +733,7 @@ impl Core {
         Survey {
             running: self.game_running(),
             conflicts: self.conflicts(),
+            crosshair: self.game_crosshair(),
             unknown: self.unknown(),
             managed: self.managed(),
             custom_base: self.custom_base(),
@@ -918,16 +923,20 @@ impl Core {
     // ---- gameinfo.gi ----
 
     pub fn backup_gameinfo(&self) -> Result<()> {
-        let path = steam::gameinfo_path(self.game()?);
-        let current = fs::read(&path).map_err(io("read", &path))?;
-        let dir = self.data.join("backups");
+        self.backup(&steam::gameinfo_path(self.game()?), "backups", "gi")
+    }
+
+    /// Keeps a copy of a game file in a folder of ours before it changes.
+    pub(crate) fn backup(&self, path: &Path, folder: &str, ext: &str) -> Result<()> {
+        let current = fs::read(path).map_err(io("read", path))?;
+        let dir = self.data.join(folder);
         fs::create_dir_all(&dir).map_err(io("create", &dir))?;
         let mut old: Vec<PathBuf> = fs::read_dir(&dir).map_err(io("read", &dir))?.flatten().map(|e| e.path()).collect();
         old.sort();
         if old.last().and_then(|p| fs::read(p).ok()).as_deref() == Some(&current[..]) {
             return Ok(());
         }
-        util::write_atomic(&dir.join(format!("{:012}-{}.gi", util::now(), unique_id())), &current)?;
+        util::write_atomic(&dir.join(format!("{:012}-{}.{ext}", util::now(), unique_id())), &current)?;
         // The very first one is the untouched file; it always stays.
         for extra in old.iter().skip(1).take((old.len() + 1).saturating_sub(BACKUPS)) {
             let _ = fs::remove_file(extra);

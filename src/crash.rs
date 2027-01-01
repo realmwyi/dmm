@@ -133,7 +133,9 @@ pub fn hide_user(text: &str, names: &[String]) -> String {
 pub fn save(data: &Path, text: &str) -> Result<String> {
     let dir = data.join("crashes");
     fs::create_dir_all(&dir).map_err(util::io("create", &dir))?;
-    let name = format!("crash-{:012}-{}.txt", util::now(), std::process::id());
+    // To the millisecond, so names sort by age even if one follows another.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let name = format!("crash-{:012}{:03}-{}.txt", at.as_secs(), at.subsec_millis(), std::process::id());
     let path = dir.join(&name);
     fs::write(&path, text).map_err(util::io("write", &path))?;
     let mut old: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_log(&p.file_name().unwrap_or_default().to_string_lossy())).collect();

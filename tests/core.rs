@@ -1,5 +1,6 @@
 use dmm::archive::{self, Want};
 use dmm::core::{stage, Clash, Core};
+use dmm::crosshair::{self, Look};
 use dmm::{gamebanana, gameinfo, import, share, steam, util, vpk};
 use std::fs;
 use std::io::Write;
@@ -1077,4 +1078,179 @@ fn reads_gamebanana_answers() {
     assert!(matches!(gamebanana::pick_update(&have, &[f(1, "a.zip", 10)]), Current));
     assert!(matches!(gamebanana::pick_update(&have, &[f(2, "a.zip", 20), f(3, "b.zip", 20)]), Newer(x) if x.id == 2));
     assert!(matches!(gamebanana::pick_update(&have, &[f(4, "x.zip", 20), f(5, "y.zip", 20)]), Ask(l) if l.len() == 2));
+}
+
+/// Made by the game: VegasDL's thin cyan cross, and the default.
+const CYAN: &str = "DL.AQDT4VzNAQK4NAL9AQIOAQWik5vGAgIFZmFsc2UCDQEFxvj3.gYCBHRydWUCCgEF7Z_qpgYCATECCgEFtMTW8wwCATUCCwEFy6TR6QcCAi0zAgoBBeXdmdIEAgExAgoBBfOHp7YDAgEwAgoBBffx1KAFAgEwAgwBBdbB3b4MAgMwLjcCCgEFksLJ8AkCATQCCQEE1eWHeQIBMAIKAQWduvr3DwIBMgIKAQXc4KbQDwIBMAIKAQXZsoWpCAIBMAIKAQWcwf2GAQIBMAIMAQWBiICZBwIDMjU1AgwBBbOa8uMEAgMyNTUCCgEFmajT9wcCATACCgEF29DgoQMCATACCgEF7M.L6AUCATA=";
+const STANDARD: &str = "DL.AQDAdYkfAQK4NAKGAgIOAQWik5vGAgIFZmFsc2UCDgEFxvj3.gYCBWZhbHNlAgoBBe2f6qYGAgEyAgsBBbTE1vMMAgIxNgIKAQXLpNHpBwIBNAIMAQXl3ZnSBAIDMC41AgoBBfOHp7YDAgExAgoBBffx1KAFAgEwAgwBBdbB3b4MAgMwLjcCCgEFksLJ8AkCATQCCwEE1eWHeQIDMC43AgoBBZ26.vcPAgEyAgoBBdzgptAPAgEwAgwBBdmyhakIAgMwLjcCDAEFnMH9hgECAzI1NQIMAQWBiICZBwIDMjU1AgwBBbOa8uMEAgMyNTUCCgEFmajT9wcCATACCgEF29DgoQMCATACCgEF7M.L6AUCATA=";
+
+#[test]
+fn crosshair_codes_are_the_games_own() {
+    // Byte for byte what the game writes.
+    assert_eq!(Look::default().code(), STANDARD);
+    let cyan = Look::from_code(CYAN).unwrap();
+    assert_eq!(cyan.code(), CYAN);
+    assert_eq!((cyan.v[crosshair::WIDTH], cyan.v[crosshair::HEIGHT], cyan.v[crosshair::GAP]), (1.0, 5.0, -3.0));
+    assert_eq!(cyan.color(crosshair::COLOR), 0x00ffff);
+    assert!(cyan.on(crosshair::STATIC));
+    // Every setting survives, the newest included.
+    let mut look = Look::default();
+    look.set(crosshair::COLLAPSE, 1.0);
+    look.set(crosshair::OPACITY, 0.337);
+    look.set(crosshair::GAP, -99.0);
+    look.set_color(crosshair::BORDER_COLOR, 0x12ab_ff & 0xffffff);
+    let back = Look::from_code(&look.code()).unwrap();
+    assert_eq!(back.v, look.v);
+    assert_eq!((back.v[crosshair::OPACITY], back.v[crosshair::GAP]), (0.34, -40.0));
+    assert_eq!(Look::from_code(&back.code()).unwrap(), back);
+}
+
+#[test]
+fn a_new_crosshair_is_plain_and_still() {
+    let look = Look::starter();
+    assert!(look.on(crosshair::PLAIN) && look.on(crosshair::STATIC));
+    // Only the four lines show, in one color, with a hole in the middle.
+    let mut seen = 0;
+    look.draw(1.0, 100, |x, y, color, part| {
+        assert!(color == 0x00ff00 && part == 1.0 && x.abs().max(y.abs()) >= 4, "{x} {y} {part}");
+        seen += 1;
+    });
+    assert_eq!(seen, 4 * 2 * 8);
+    assert_eq!(Look::from_code(&look.code()).unwrap(), look);
+}
+
+#[test]
+fn broken_crosshair_codes_are_refused() {
+    for cut in 0..CYAN.len() - 4 {
+        assert!(Look::from_code(&CYAN[..cut]).is_err(), "{cut}");
+    }
+    for at in (3..CYAN.len() - 2).step_by(3) {
+        let mut b = CYAN.as_bytes().to_vec();
+        b[at] = if b[at] == b'A' { b'B' } else { b'A' };
+        let changed = String::from_utf8(b).unwrap();
+        assert!(Look::from_code(&changed).is_err(), "{at}");
+    }
+    assert!(Look::find("hello").err().unwrap().contains("starts with DL."));
+    assert_eq!(Look::find(&format!("mine: {CYAN}\nold `{STANDARD}`")).unwrap().len(), 2);
+    // Old lists of console commands work as well.
+    assert!(Look::find("citadel_crosshair_disable_hero_specific_crosshairs true").unwrap()[0].on(crosshair::PLAIN));
+    let one = Look::find("citadel_crosshair_pip_gap -2; citadel_crosshair_color_r 999; citadel_crosshair_dot_size nan; quit").unwrap();
+    assert_eq!((one[0].v[crosshair::GAP], one[0].v[crosshair::COLOR], one[0].v[crosshair::DOT]), (-2.0, 255.0, 4.0));
+}
+
+fn drawn(look: &Look) -> std::collections::BTreeMap<(i32, i32), f32> {
+    let mut out = std::collections::BTreeMap::new();
+    look.draw(1.0, 200, |x, y, _, part| *out.entry((x, y)).or_insert(0.0) += part);
+    out
+}
+
+#[test]
+fn crosshairs_are_drawn_to_the_pixel() {
+    // Motion off: lines sit 11 px plus the gap from the centre, by their middle.
+    let mut look = Look::default();
+    look.set(crosshair::STATIC, 1.0);
+    let p = drawn(&look);
+    let up = |y: i32| p.get(&(0, -y)).copied().unwrap_or(0.0);
+    assert_eq!(up(24), 0.7, "border");
+    assert!((9..=23).all(|y| up(y) == 0.5), "line");
+    assert_eq!((up(8), up(7), up(25)), (0.5, 0.7, 0.0));
+    assert_eq!(p.get(&(1, -12)), Some(&0.7));
+    assert_eq!(p.get(&(2, -12)), None);
+    // The same on all four sides.
+    for (&(x, y), part) in &p {
+        for other in [(-1 - x, y), (x, -1 - y), (y, x)] {
+            assert!((p[&other] - part).abs() < 0.001);
+        }
+    }
+    // Odd sizes land between pixels and share them.
+    look.set(crosshair::HEIGHT, 5.0);
+    look.set(crosshair::BORDER_OPACITY, 0.0);
+    look.set(crosshair::GAP, -3.0);
+    let p = drawn(&look);
+    assert_eq!((p[&(0, -11)], p[&(0, -10)], p[&(0, -6)]), (0.25, 0.5, 0.25));
+    // Nothing leaves the area it was given, whatever the numbers.
+    let wild = Look::find("citadel_crosshair_pip_gap 500; citadel_crosshair_pip_height 500; citadel_crosshair_dot_size 500; citadel_crosshair_dot_outline_gap 500").unwrap();
+    wild[0].draw(4.0, 50, |x, y, _, part| assert!((-50..50).contains(&x) && (-50..50).contains(&y) && (0.0..=1.0).contains(&part)));
+}
+
+/// As the game writes it.
+const SETTINGS: &str = "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->\n{\n\tbase = \n\t{\n\t\tcrosshair_themed = \"true\"\n\t\tcrosshair_pip_gap_static = \"false\"\n\t\tcrosshair_pip_width = \"18\"\n\t\tcrosshair_pip_height = \"27\"\n\t\tcrosshair_pip_gap = \"-9\"\n\t\tcrosshair_pip_opacity = \"0.5\"\n\t\tcancel_with_ability_key = \"false\"\n\t\tmouse_sensitivity = \"1.25\"\n\t}\n\theroes = \n\t{\n\t}\n}";
+
+#[test]
+fn applying_a_crosshair_changes_nothing_else() {
+    let s = Sandbox::new("aim");
+    let mut c = s.core();
+    let copy = s.game().join("game/citadel/cfg/citadel_hero_settings.lst");
+    let users = [s.root.join("Steam/userdata/11"), s.root.join("Steam/userdata/22")];
+    let [other_user, path] = users.map(|u| u.join("1422450/remote/cfg/citadel_hero_settings.lst"));
+    let look = Look::from_code(CYAN).unwrap();
+    assert!(c.use_crosshair(&look).err().unwrap().contains("Couldn't find Deadlock's settings"));
+    for p in [&copy, &other_user, &path] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, SETTINGS).unwrap();
+    }
+    // Whoever is signed in; with Steam closed, whoever played last.
+    let root = [s.root.join("Steam")];
+    assert_eq!(steam::settings_file(&root, Some(11)).unwrap(), other_user);
+    assert_eq!(steam::settings_file(&root, Some(33)), None);
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::File::options().write(true).open(&other_user).unwrap().set_modified(earlier).unwrap();
+    assert_eq!(steam::settings_file(&root, None).unwrap(), path);
+    c.settings = Some(path.clone());
+    let before = c.game_crosshair().unwrap();
+    assert_eq!((before.v[crosshair::WIDTH], before.v[crosshair::GAP], before.on(crosshair::PLAIN)), (18.0, -9.0, true));
+    assert!(!c.use_crosshair(&look).unwrap());
+    assert_eq!(c.game_crosshair().unwrap().v, look.v);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), fs::read_to_string(&path).unwrap());
+    assert_eq!(fs::read_to_string(&other_user).unwrap(), SETTINGS, "another account");
+    // What the game had is kept in the list, once, and as a file.
+    assert_eq!(c.state.crosshairs.len(), 1);
+    assert_eq!(Look::from_code(&c.state.crosshairs[0].code).unwrap().v, before.v);
+    assert!(fs::read_dir(c.data.join("backups-settings")).unwrap().flatten().any(|f| fs::read_to_string(f.path()).unwrap() == SETTINGS));
+    let other = |t: &str| t.lines().filter(|l| !l.contains("crosshair_")).map(str::to_string).collect::<Vec<_>>();
+    let now = fs::read_to_string(&path).unwrap();
+    assert_eq!(other(&now), other(SETTINGS));
+    assert!(now.contains("\t\tcrosshair_pip_width = \"1\"\n") && now.contains("\t\tcrosshair_pip_gap_collapse = \"false\"\n"));
+    // Back again; only the lines the game hadn't written yet are new.
+    c.use_crosshair(&before).unwrap();
+    let back = fs::read_to_string(&path).unwrap();
+    assert!(SETTINGS.lines().all(|l| back.lines().any(|b| b == l)));
+    // A hero's own crosshair stays.
+    let hero = SETTINGS.replace("\theroes = \n\t{\n", "\theroes = \n\t{\n\t\thero_haze = \n\t\t{\n\t\t\tcrosshair_pip_width = \"7\"\n\t\t}\n");
+    fs::write(&path, &hero).unwrap();
+    assert!(c.use_crosshair(&look).unwrap());
+    assert!(fs::read_to_string(&path).unwrap().contains("\t\t\tcrosshair_pip_width = \"7\"\n"));
+    // Anything unfamiliar is left alone.
+    for odd in ["", "{}", &SETTINGS[..200], &SETTINGS.replace("base", "core"), &SETTINGS.replace("\"18\"", "18"), &SETTINGS.replace("\"18\"", "\"wide\""), &SETTINGS.replace("encoding:text", "encoding:binary")] {
+        fs::write(&path, odd).unwrap();
+        assert!(c.use_crosshair(&look).err().unwrap().contains("wasn't changed"), "{odd}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), odd);
+    }
+    // Not while the game runs; the list itself can change.
+    fs::write(&path, SETTINGS).unwrap();
+    let (mut busy, _) = Core::load(&c.data, || true).unwrap();
+    busy.settings = Some(path.clone());
+    assert_eq!(busy.use_crosshair(&look).err().unwrap(), "Close Deadlock first");
+    busy.state.crosshairs.clear();
+    let id = busy.add_crosshair(" ", &look).unwrap();
+    busy.rename_crosshair(&id, "Cyan").unwrap();
+    let (again, _) = Core::load(&c.data, || false).unwrap();
+    assert_eq!((again.state.crosshairs[0].name.as_str(), again.state.crosshairs[0].code.as_str()), ("Cyan", CYAN));
+}
+
+#[test]
+fn only_the_players_own_crosshair_is_kept_when_applying() {
+    let s = Sandbox::new("aim-again");
+    let mut c = s.core();
+    let path = s.root.join("settings.lst");
+    fs::write(&path, SETTINGS).unwrap();
+    c.settings = Some(path);
+    let mut look = Look::starter();
+    for width in [3.0, 4.0, 5.0] {
+        look.set(crosshair::WIDTH, width);
+        c.use_crosshair(&look).unwrap();
+        assert_eq!(c.game_crosshair().unwrap().v, look.v);
+    }
+    let names: Vec<_> = c.state.crosshairs.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["From game"], "the first one only, not every change");
 }

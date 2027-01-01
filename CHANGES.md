@@ -1,5 +1,11 @@
 # Changes
 
+## 1.4.2
+
+- New Crosshair tab: make and keep crosshairs, with a preview drawn the way the game does it.
+- It reads and writes the game's own `DL.` codes.
+- "Apply" gives Deadlock the crosshair and leaves its other settings alone. The one you had is kept in the list.
+
 ## 1.4.1
 
 - "Conflict" only shows for two skins of one hero, or two versions of the same mod.
