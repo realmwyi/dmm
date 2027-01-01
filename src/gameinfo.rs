@@ -358,3 +358,24 @@ pub fn missing_keys(config: &str, stock: &str) -> Vec<String> {
     out.dedup();
     out
 }
+
+/// Every setting that configs like to change, as a short number.
+pub fn marks(text: &str) -> Vec<u32> {
+    let Ok(all) = entries(text) else { return Vec::new() };
+    all.iter()
+        .filter(|e| e.path.starts_with("gameinfo/convars/") || tunable(&e.path))
+        .filter_map(|e| Some((&e.path, e.value.as_ref()?)))
+        .map(|(path, value)| {
+            let sum = md5::compute(format!("{path}={}", value.trim().to_ascii_lowercase())).0;
+            u32::from_le_bytes([sum[0], sum[1], sum[2], sum[3]])
+        })
+        .collect()
+}
+
+/// Whether the settings are someone's config rather than Valve's own. A game
+/// patch brings a few settings the table lacks; configs bring dozens.
+pub fn is_custom(text: &str) -> bool {
+    static STOCK: &[u8] = include_bytes!("stock.bin");
+    let known: std::collections::HashSet<[u8; 4]> = STOCK.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    marks(text).iter().filter(|m| !known.contains(&m.to_le_bytes())).count() >= 15
+}

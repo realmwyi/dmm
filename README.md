@@ -14,6 +14,8 @@ Windows may warn about an unknown publisher because the file isn't signed: choos
 
 Your library lives in `%LOCALAPPDATA%\DMM`, including backups of `gameinfo.gi`.
 
+Mods and a custom `gameinfo.gi` that were there before show up as "Unknown" and keep working untouched until you add them.
+
 ## What it touches
 
 - Writes: `%LOCALAPPDATA%\DMM`, and in the Deadlock folder only `game\citadel\addons` and `game\citadel\gameinfo.gi`. "Save to file" writes where you choose.
@@ -29,6 +31,8 @@ cargo build --release
 
 From Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs mingw-w64).
 `cargo test` runs the core tests.
+
+`src/stock.bin` lists the settings Valve has shipped, used to spot custom `gameinfo.gi` files. `examples/stock.rs` rebuilds it.
 
 RAR support uses the UnRAR source, under its own license (free to use for extraction).
 

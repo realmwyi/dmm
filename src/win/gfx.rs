@@ -222,6 +222,15 @@ impl Canvas {
         }
     }
 
+    /// A small "i" in a circle.
+    pub fn info(&mut self, cx: i32, cy: i32, color: u32, behind: u32) {
+        let d = self.px(15);
+        self.round(R::new(cx - d / 2, cy - d / 2, d, d), d, color);
+        let w = self.px(2);
+        self.fill(R::new(cx - w / 2, cy - self.px(4), w, w), behind);
+        self.fill(R::new(cx - w / 2, cy - self.px(1), w, self.px(5)), behind);
+    }
+
     /// A cog wheel `size` across, centred on (cx, cy).
     pub fn cog(&mut self, cx: i32, cy: i32, size: i32, color: u32) {
         let half = size as f32 / 2.0;

@@ -77,3 +77,19 @@ pub fn from_paths(paths: &[String]) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// What a VPK seems to be, judged by the files it replaces.
+pub fn describe(paths: &[String]) -> String {
+    if let Some(hero) = from_paths(paths) {
+        return format!("{hero} skin");
+    }
+    const KINDS: &[(&str, &str)] = &[("sounds", "Sounds"), ("soundevents", "Sounds"), ("panorama", "HUD or icons"), ("models", "Models"), ("particles", "Effects"), ("materials", "Textures"), ("maps", "Map"), ("resource", "Text"), ("scripts", "Game data")];
+    let mut best = ("Mod", 0);
+    for (dir, kind) in KINDS {
+        let n = paths.iter().filter(|p| p.split('/').next() == Some(dir)).count();
+        if n > best.1 {
+            best = (kind, n);
+        }
+    }
+    best.0.into()
+}

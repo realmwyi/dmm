@@ -140,12 +140,29 @@ fn tidy_name(raw: &str) -> String {
     if n.is_empty() { "Mod".into() } else { n }
 }
 
+/// A file as it was when read: path, size and time.
+type Stamp = (PathBuf, u64, Option<std::time::SystemTime>);
+
+/// A mod file in the game folder that the library doesn't know.
+#[derive(Clone, Debug)]
+pub struct Unknown {
+    /// The main file and its numbered parts.
+    pub files: Vec<PathBuf>,
+    /// Its name in the game folder, such as "pak03".
+    pub pak: String,
+    /// What it seems to be, such as "Haze skin".
+    pub guess: String,
+    /// How many game files it replaces.
+    pub changes: usize,
+    pub size: u64,
+}
+
 #[derive(Clone)]
 pub struct Core {
     pub data: PathBuf,
     pub state: State,
     probe: Probe,
-    listing: HashMap<PathBuf, Arc<Vec<(String, u32)>>>,
+    listing: HashMap<Stamp, Arc<Vec<(String, u32)>>>,
 }
 
 /// What the library screen shows besides the saved state.
@@ -153,7 +170,11 @@ pub struct Core {
 pub struct Survey {
     pub running: bool,
     pub conflicts: BTreeMap<String, Vec<String>>,
-    pub foreign: usize,
+    pub unknown: Vec<Unknown>,
+    /// Another mod manager looks after files in the game folder.
+    pub managed: bool,
+    /// gameinfo.gi had custom settings before any config of ours.
+    pub custom_base: bool,
     pub missing: HashSet<String>,
     pub outdated: HashSet<String>,
 }
@@ -463,6 +484,16 @@ impl Core {
         }
     }
 
+    /// Says which GameBanana file a mod is, so it can be updated.
+    pub fn link(&mut self, id: &str, gb: Source, name: &str, about: &str) -> Result<()> {
+        if let Some(m) = self.state.mods.get_mut(id) {
+            m.gb = Some(gb);
+            m.name = name.chars().take(120).collect();
+            m.about = about.chars().take(200).collect();
+        }
+        self.save()
+    }
+
     /// Notes that the player looked at files up to `date` and kept theirs.
     pub fn skip_update(&mut self, id: &str, date: u64) -> Result<()> {
         if let Some(g) = self.state.mods.get_mut(id).and_then(|m| m.gb.as_mut()) {
@@ -620,7 +651,9 @@ impl Core {
     }
 
     fn entries_of(&mut self, path: &Path) -> Arc<Vec<(String, u32)>> {
-        self.listing.entry(path.to_path_buf()).or_insert_with(|| Arc::new(vpk::read(path).unwrap_or_default().files)).clone()
+        let meta = fs::metadata(path).ok();
+        let stamp = (path.to_path_buf(), meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()));
+        self.listing.entry(stamp).or_insert_with(|| Arc::new(vpk::read(path).unwrap_or_default().files)).clone()
     }
 
     /// For each enabled mod, the names of other enabled mods replacing the same
@@ -657,7 +690,9 @@ impl Core {
         Survey {
             running: self.game_running(),
             conflicts: self.conflicts(),
-            foreign: self.foreign().len(),
+            unknown: self.unknown(),
+            managed: self.managed(),
+            custom_base: self.custom_base(),
             missing: self.state.mods.keys().filter(|id| self.missing(id)).cloned().collect(),
             outdated: self.state.configs.iter().filter(|c| self.outdated(c)).map(|c| c.id.clone()).collect(),
         }
@@ -687,6 +722,23 @@ impl Core {
             }
         }
         out
+    }
+
+    /// The same, one entry per mod, with a guess at what each is.
+    pub fn unknown(&mut self) -> Vec<Unknown> {
+        let groups = group_paks(self.foreign());
+        groups.into_iter().map(|((_, pak), files)| {
+            let main = files.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none());
+            let inside = main.map(|m| self.entries_of(m)).unwrap_or_default();
+            let paths: Vec<String> = inside.iter().map(|f| f.0.clone()).collect();
+            Unknown {
+                guess: if paths.is_empty() { "Damaged file".into() } else { heroes::describe(&paths) },
+                changes: paths.len(),
+                size: files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum(),
+                pak,
+                files,
+            }
+        }).collect()
     }
 
     fn desired(&self) -> Result<Vec<Deployed>> {
@@ -851,7 +903,7 @@ impl Core {
         let mut note = None;
         if self.state.config_on.is_some() && !self.config_in_place(&self.read_gameinfo()?) {
             self.state.config_on = None;
-            note = Some("A game update replaced gameinfo.gi, so your config is off".to_string());
+            note = Some("gameinfo.gi was replaced by an update or repair, so your config is off".to_string());
         }
         if self.state.dirty || self.state.own_folder || self.profile().mods.iter().any(|e| e.on) || !self.state.deployed.is_empty() {
             self.apply()?;
@@ -872,20 +924,16 @@ impl Core {
     /// Takes mod files put there by hand or by another manager into the library.
     pub fn take_over(&mut self) -> Result<Taken> {
         let (files, managed) = (self.foreign(), self.managed());
-        self.adopt(files, managed)
+        self.adopt(files, managed, None)
     }
 
     /// With `managed`, files are only copied and our own folder takes their
-    /// place. Otherwise they are moved, and a backup is kept.
-    pub fn adopt(&mut self, files: Vec<PathBuf>, managed: bool) -> Result<Taken> {
+    /// place. Otherwise they are moved, and a backup is kept. Without a name,
+    /// each is called what it seems to be.
+    pub fn adopt(&mut self, files: Vec<PathBuf>, managed: bool, name: Option<&str>) -> Result<Taken> {
         self.check_closed()?;
         let mut taken = Taken::default();
-        // Group each main file with its parts.
-        let mut groups: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
-        for f in files.into_iter().filter(|f| f.is_file()) {
-            let (base, _, _) = split_vpk_name(&name_of(&f));
-            groups.entry((f.parent().unwrap_or(Path::new("")).to_path_buf(), base)).or_default().push(f);
-        }
+        let groups = group_paks(files);
         let backup = self.data.join("moved").join(unique_id());
         for (i, ((_, base), group)) in groups.into_iter().enumerate() {
             let mut take = || -> Result<()> {
@@ -896,7 +944,12 @@ impl Core {
                         let named: Vec<_> = group.iter().map(|f| (f.clone(), name_of(f))).collect();
                         let staged = stage_files(&self.data, &base, &named)?;
                         taken.mods += 1;
-                        self.add(staged, Some(format!("Imported {base}")), None, None, false)?
+                        let paths: Vec<String> = self.entries_of(main).iter().map(|f| f.0.clone()).collect();
+                        let label = match name.map(str::trim).filter(|n| !n.is_empty()) {
+                            Some(n) => n.to_string(),
+                            None => format!("{} ({base})", heroes::describe(&paths)),
+                        };
+                        self.add(staged, Some(label), None, None, false)?
                     }
                 };
                 if !managed {
@@ -951,6 +1004,16 @@ impl Core {
 pub struct Taken {
     pub mods: usize,
     pub skipped: Vec<String>,
+}
+
+/// Each main file with its parts, by folder and pak name.
+fn group_paks(files: Vec<PathBuf>) -> BTreeMap<(PathBuf, String), Vec<PathBuf>> {
+    let mut groups: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
+    for f in files.into_iter().filter(|f| f.is_file()) {
+        let (base, _, _) = split_vpk_name(&name_of(&f));
+        groups.entry((f.parent().unwrap_or(Path::new("")).to_path_buf(), base)).or_default().push(f);
+    }
+    groups
 }
 
 /// Is `name` in `dir` a file we put there and nobody has replaced?

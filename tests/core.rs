@@ -731,6 +731,60 @@ fn download_rules_ages_and_notes() {
 }
 
 #[test]
+fn first_run_with_mods_already_in_the_game() {
+    let s = Sandbox::new("firstrun");
+    fs::create_dir_all(s.addons()).unwrap();
+    let put = |n: &str, paths: &[&str]| fs::write(s.addons().join(n), vpk::build(paths)).unwrap();
+    put("pak01_dir.vpk", &["models/heroes_staging/haze/haze.vmdl_c"]);
+    put("pak05_dir.vpk", &["sounds/a.vsnd_c", "sounds/b.vsnd_c", "materials/c.vmat_c"]);
+    fs::write(s.addons().join("pak07_dir.vpk"), b"junk").unwrap();
+    // A tuned gameinfo.gi that already loads addons.
+    let tuned: String = (0..20).map(|n| format!("\t\tr_tweak_{n} {n}\r\n")).collect();
+    let mine = gameinfo::add_mods_line(&STOCK.replace("\t\tfps_max 400\r\n", &tuned)).unwrap().unwrap().replace(" // DMM", "");
+    let path = steam::gameinfo_path(&s.game());
+    fs::write(&path, &mine).unwrap();
+    let mut before = Vec::new();
+    snapshot(&s.game(), &mut before);
+
+    let mut c = s.core();
+    c.check_game().unwrap();
+    let v = c.survey();
+    assert_eq!(v.unknown.iter().map(|u| (u.pak.as_str(), u.guess.as_str(), u.changes)).collect::<Vec<_>>(), [("pak01", "Haze skin", 1), ("pak05", "Sounds", 3), ("pak07", "Damaged file", 0)]);
+    assert!(v.custom_base && !v.managed);
+    let mut after = Vec::new();
+    snapshot(&s.game(), &mut after);
+    assert!(before == after, "looking changes nothing");
+
+    // Name one; the other stays as it is.
+    let one = v.unknown[0].files.clone();
+    assert_eq!(c.adopt(one, false, Some("Ninja Haze")).unwrap().mods, 1);
+    let m = c.state.mods.values().next().unwrap();
+    assert_eq!((m.name.as_str(), m.hero.as_deref()), ("Ninja Haze", Some("Haze")));
+    assert_eq!(paks(&s.addons()), ["pak01_dir.vpk", "pak05_dir.vpk", "pak07_dir.vpk"]);
+    assert_eq!(c.survey().unknown.len(), 2);
+    // The rest get names by themselves; the damaged one is left alone.
+    let t = c.take_over().unwrap();
+    assert_eq!((t.mods, t.skipped.len()), (1, 1));
+    assert!(c.state.mods.values().any(|m| m.name == "Sounds (pak05)"));
+
+    // The config gets a name without changing a byte.
+    c.adopt_config("Potato").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+    assert!(c.check_game().unwrap().is_none());
+    assert_eq!(c.state.configs[0].name, "Potato");
+    assert!(c.state.config_on.is_some() && c.survey().custom_base);
+    // Steam's repair brings Valve's file back.
+    fs::write(&path, STOCK).unwrap();
+    assert!(c.check_game().unwrap().is_some());
+    assert!(!c.survey().custom_base && c.state.config_on.is_none());
+    let id = c.state.configs[0].id.clone();
+    c.use_config(&id).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains("r_tweak_19 19"));
+    c.restore_config().unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("r_tweak"));
+}
+
+#[test]
 fn reads_gamebanana_answers() {
     let v = serde_json::json!({"_aMetadata": {"_bIsComplete": false}, "_aRecords": [
         {"_idRow": 1, "_sModelName": "Mod", "_sName": "Skin", "_aSubmitter": {"_sName": "me"},

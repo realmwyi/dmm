@@ -148,7 +148,7 @@ impl Core {
             self.switch_profile(first)?;
             if self.state.own_folder {
                 // Files DMM doesn't list, such as ones added by hand.
-                let more = self.adopt(loading, true)?;
+                let more = self.adopt(loading, true, None)?;
                 report.mods += more.mods;
                 report.skipped.extend(more.skipped);
             }

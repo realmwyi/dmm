@@ -259,14 +259,15 @@ impl App {
         let search = R::new(pad, by, (x - pad - self.p(6)).min(self.p(320)), bh);
         let mut view = R::new(body.x, body.y + bar, body.w, body.h - bar);
 
-        if self.survey.foreign > 0 {
+        if !self.survey.unknown.is_empty() {
             let n = R::new(pad, view.y, body.w - pad * 2, self.p(28));
             let rad = self.p(4);
             self.canvas.round(n, rad, th().warn_bg);
-            let label = format!("Other mod files in the game folder: {}", self.survey.foreign);
+            let label = format!("{}: {}", if self.survey.managed { "Mods from another manager" } else { "Unknown mods in the game folder" }, self.survey.unknown.len());
             self.canvas.text(R::new(n.x + pad, n.y, n.w, n.h), &label, Font::Normal, th().warn, Align::Left);
-            let bw = self.text_width("Add to library");
-            self.button(R::new(n.x + n.w - bw - self.p(3), n.y + self.p(3), bw, self.p(22)), "Add to library", false, act(|a| a.take_over()));
+            let all = if self.survey.managed { "Copy to library" } else { "Add all" };
+            let bw = self.text_width(all);
+            self.button(R::new(n.x + n.w - bw - self.p(3), n.y + self.p(3), bw, self.p(22)), all, false, act(|a| a.take_over()));
             view.y += self.p(32);
             view.h -= self.p(32);
         }
@@ -275,7 +276,7 @@ impl App {
             self.empty(view, "Deadlock wasn't found", Some(("Choose folder", act(|a| a.choose_game()))));
             return search;
         }
-        if self.core.state.mods.is_empty() {
+        if self.core.state.mods.is_empty() && self.survey.unknown.is_empty() {
             self.empty(view, "Drop mod files here", Some(("Browse mods", act(|a| a.open_tab(Tab::Browse)))));
             return search;
         }
@@ -288,8 +289,40 @@ impl App {
         let row = self.p(if detailed { 46 } else { ROW });
         let paks = self.core.pak_numbers();
         self.canvas.clip(view);
+        // Mods already in the game that the library doesn't know come first.
+        let strange: Vec<(usize, String, String)> = self.survey.unknown.iter().enumerate().map(|(n, u)| (n, u.guess.clone(), u.pak.clone())).filter(|(_, g, p)| format!("unknown {g} {p}").to_lowercase().contains(&filter)).collect();
+        for (line, (n, guess, pak)) in strange.iter().enumerate() {
+            let r = R::new(view.x, view.y + line as i32 * row - self.scroll, view.w, row);
+            if r.y + r.h < view.y || r.y > view.y + view.h {
+                continue;
+            }
+            if self.hover(r) {
+                self.canvas.fill(r, th().panel);
+            }
+            let (n, cy) = (*n, r.y + row / 2);
+            let icon = R::new(r.x, r.y, pad + self.p(36), row);
+            let color = if self.hover(icon) { th().text } else { th().warn };
+            self.canvas.info(r.x + pad + self.p(16), cy, color, th().bg);
+            self.hit_in(r, view, act(move |a| a.explain_unknown(n)));
+            let (bh, mut end) = (self.p(ROW - 6), r.x + r.w - pad);
+            if !self.survey.managed {
+                let w = self.text_width("Add");
+                let b = R::new(end - w, cy - bh / 2, w, bh);
+                let rad = self.p(4);
+                let bg = if self.hover(b) { th().hover } else { th().raised };
+                self.canvas.round(b, rad, bg);
+                self.canvas.text(b, "Add", Font::Normal, th().text, Align::Center);
+                self.hit_in(b, view, act(move |a| a.add_unknown(n)));
+                end = b.x - self.p(10);
+            }
+            self.canvas.text(R::new(end - self.p(50), r.y, self.p(50), row), pak, Font::Small, th().dim, Align::Right);
+            end -= self.p(60);
+            let nx = r.x + pad + self.p(42);
+            self.canvas.text(R::new(nx, r.y, end - nx, row), &format!("Unknown: {guess}"), Font::Normal, th().text, Align::Left);
+        }
+        let skip = strange.len() as i32;
         for (n, (pos, id, on)) in list.iter().enumerate() {
-            let r = R::new(view.x, view.y + n as i32 * row - self.scroll, view.w, row);
+            let r = R::new(view.x, view.y + (skip + n as i32) * row - self.scroll, view.w, row);
             if r.y + r.h < view.y || r.y > view.y + view.h {
                 continue;
             }
@@ -367,7 +400,7 @@ impl App {
                 self.canvas.fill(R::new(view.x + pad, y - 1, view.w - pad * 2, self.p(2)), th().accent);
             }
         }
-        self.scrollbar(view, list.len() as i32 * row);
+        self.scrollbar(view, (skip + list.len() as i32) * row);
         search
     }
 
@@ -750,21 +783,40 @@ impl App {
             a.search_store();
         }));
         x += w + gap;
-        if self.core.state.config_on.is_some() {
+        if self.core.state.config_on.is_some() || self.survey.custom_base {
             let w = self.text_width("Restore original");
             self.button(R::new(x, by, w, bh), "Restore original", false, act(|a| {
-                a.edit(|c| c.restore_config());
+                a.restore_original();
             }));
         }
+        let strange = self.core.state.config_on.is_none() && self.survey.custom_base;
         let view = R::new(body.x, body.y + bar, body.w, body.h - bar);
-        if self.core.state.configs.is_empty() {
+        if self.core.state.configs.is_empty() && !strange {
             return self.empty(view, "Drop a gameinfo.gi config here", None);
         }
         self.canvas.clip(view);
         let row = self.p(ROW);
         let configs = self.core.state.configs.clone();
+        if strange {
+            let r = R::new(view.x, view.y - self.scroll, view.w, row);
+            if self.hover(r) {
+                self.canvas.fill(r, th().panel);
+            }
+            self.canvas.info(r.x + pad + self.p(10), r.y + row / 2, th().warn, th().bg);
+            self.hit_in(r, view, act(|a| a.alert("Your gameinfo.gi has settings that aren't Valve's, from before this app. It's in use and wasn't changed. Add it to give it a name.")));
+            let w = self.text_width("Add");
+            let b = R::new(r.x + r.w - pad - w, r.y + self.p(3), w, row - self.p(6));
+            let rad = self.p(4);
+            let bg = if self.hover(b) { th().hover } else { th().raised };
+            self.canvas.round(b, rad, bg);
+            self.canvas.text(b, "Add", Font::Normal, th().text, Align::Center);
+            self.hit_in(b, view, act(|a| a.name_config()));
+            let nx = r.x + pad + self.p(26);
+            self.canvas.text(R::new(nx, r.y, b.x - nx - pad, row), "Unknown config, in use", Font::Normal, th().text, Align::Left);
+        }
+        let skip = strange as i32;
         for (n, c) in configs.iter().enumerate() {
-            let r = R::new(view.x, view.y + n as i32 * row - self.scroll, view.w, row);
+            let r = R::new(view.x, view.y + (skip + n as i32) * row - self.scroll, view.w, row);
             if self.hover(r) {
                 self.canvas.fill(r, th().panel);
             }
@@ -772,16 +824,10 @@ impl App {
             let outdated = self.survey.outdated.contains(&c.id);
             let id = c.id.clone();
             self.hit_in(r, view, act(move |a| {
-                let id = id.clone();
                 if on {
-                    a.edit(|c| c.restore_config());
-                } else if outdated {
-                    a.confirm("This config is older than your game version and may not work well. Use it?", "Use", move |a| {
-                        let id = id.clone();
-                        a.edit(move |c| c.use_config(&id));
-                    });
+                    a.restore_original();
                 } else {
-                    a.edit(move |c| c.use_config(&id));
+                    a.use_config(&id, outdated);
                 }
             }));
             self.radio(r.x + pad + self.p(4), r.y + row / 2, on);
@@ -797,7 +843,14 @@ impl App {
                     a.edit(move |c| c.delete_config(&id));
                 });
             }));
-            let mut end = d.x - self.p(8);
+            let mut end = d.x - self.p(4);
+            let rw = self.text_width("Rename");
+            let b = R::new(end - rw, d.y, rw, d.h);
+            let color = if self.hover(b) { th().text } else { th().dim };
+            self.canvas.text(b, "Rename", Font::Small, color, Align::Center);
+            let (id, name) = (c.id.clone(), c.name.clone());
+            self.hit_in(b, view, act(move |a| a.rename_config(&id, &name)));
+            end = b.x - self.p(8);
             if outdated {
                 let ow = self.text_width("Outdated");
                 self.canvas.text(R::new(end - ow, r.y, ow, row), "Outdated", Font::Small, th().warn, Align::Center);
@@ -806,7 +859,7 @@ impl App {
             let nx = r.x + pad + self.p(26);
             self.canvas.text(R::new(nx, r.y, end - nx, row), &c.name, Font::Normal, th().text, Align::Left);
         }
-        self.scrollbar(view, configs.len() as i32 * row);
+        self.scrollbar(view, (skip + configs.len() as i32) * row);
     }
 
     /// The menu's rectangle and how many items go in each column.

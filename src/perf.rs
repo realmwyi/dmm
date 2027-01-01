@@ -110,6 +110,36 @@ impl Core {
         self.save()
     }
 
+    /// Whether what the game would have without our config is custom too, made
+    /// before this app was used.
+    pub fn custom_base(&self) -> bool {
+        self.stock().is_ok_and(|t| gameinfo::is_custom(&t))
+    }
+
+    /// Keeps the config that is already in the game under a name.
+    pub fn adopt_config(&mut self, name: &str) -> Result<()> {
+        self.check_closed()?;
+        let current = self.read_gameinfo()?;
+        let plain = gameinfo::strip_ours(&current);
+        let dir = self.data.join("configs");
+        fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+        let id = unique_id();
+        util::write_atomic(&self.config_path(&id), plain.as_bytes())?;
+        util::write_atomic(&self.data.join("original.gi"), plain.as_bytes())?;
+        let name = if name.trim().is_empty() { "My config" } else { name.trim() };
+        self.state.configs.push(Config { id: id.clone(), name: name.chars().take(80).collect(), made: 0 });
+        self.state.config_on = Some(id);
+        self.state.config_hash = config_hash(&current);
+        self.save()
+    }
+
+    pub fn rename_config(&mut self, id: &str, name: &str) -> Result<()> {
+        if let Some(c) = self.state.configs.iter_mut().find(|c| c.id == id).filter(|_| !name.trim().is_empty()) {
+            c.name = name.trim().chars().take(80).collect();
+        }
+        self.save()
+    }
+
     pub fn delete_config(&mut self, id: &str) -> Result<()> {
         self.check_closed()?;
         if self.state.config_on.as_deref() == Some(id) {

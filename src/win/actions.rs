@@ -166,7 +166,7 @@ impl App {
     }
 
     pub fn take_over(&mut self) {
-        let managed = self.core.managed();
+        let managed = self.survey.managed;
         let text = if managed { "Copy these mods into the library and load them from here? The other manager's files stay as they are." } else { "Move these mods into the library? A backup is kept." };
         self.confirm(text, if managed { "Copy" } else { "Move" }, move |a| {
             if managed && !a.dmm_dirs.is_empty() && !a.core.state.mods.values().any(|m| !m.from.is_empty()) {
@@ -178,6 +178,102 @@ impl App {
                 Err(e) => a.alert(&e),
             });
         });
+    }
+
+    /// What is known about a mod file this app didn't install.
+    pub fn explain_unknown(&mut self, n: usize) {
+        let Some(u) = self.survey.unknown.get(n) else { return };
+        let who = if self.survey.managed { "Another mod manager put it there." } else { "It was there before, or was added by hand." };
+        let text = format!("{}_dir.vpk isn't from this app. {who}\nLooks like: {}\nGame files it changes: {}\nSize: {:.1} MB", u.pak, u.guess, u.changes, u.size as f64 / 1_048_576.0);
+        self.alert(&text);
+    }
+
+    pub fn add_unknown(&mut self, n: usize) {
+        let Some(u) = self.survey.unknown.get(n).cloned() else { return };
+        self.ask("Name this mod", &format!("{} ({})", u.guess, u.pak), "Add", move |a, name| {
+            let files = u.files.clone();
+            a.change(move |c| c.adopt(files, false, Some(&name)), |a, r| match r {
+                Ok(t) if !t.skipped.is_empty() => a.alert(&format!("Couldn't add {}", lines(&t.skipped))),
+                Ok(_) => {}
+                Err(e) => a.alert(&e),
+            });
+        });
+    }
+
+    /// Ties a mod added from a file to its GameBanana page.
+    fn link_menu(&mut self, id: &str) {
+        let id = id.to_string();
+        self.ask("Paste the mod's GameBanana link", "", "Link", move |a, link| {
+            let Some((kind, number)) = gb::parse_link(&link) else {
+                return a.alert("That isn't a GameBanana mod link, like gamebanana.com/mods/123");
+            };
+            let (id, url) = (id.clone(), gb::profile_url(&a.api, kind, number));
+            a.task("Getting mod page", move |_| gb::parse_page(kind, &net::json(&url)?), move |a, r| {
+                let page = match r {
+                    Ok(p) => p,
+                    Err(e) => return a.alert(&e),
+                };
+                // Without knowing the file, only what comes after today is an update.
+                let unsure = Source { kind: kind.into(), id: number, file_date: dmm::util::now(), ..Default::default() };
+                let mut picks: Vec<(String, Source)> = page.files.iter().map(|f| (file_label(f), source(kind, number, f))).collect();
+                picks.push(("Not sure which file".into(), unsure));
+                let items = picks.into_iter().map(|(label, from)| {
+                    let (id, name, text) = (id.clone(), page.item.name.clone(), about(&page));
+                    (label, false, act(move |a| {
+                        let (id, from, name, text) = (id.clone(), from.clone(), name.clone(), text.clone());
+                        a.edit(move |c| c.link(&id, from, &name, &text));
+                    }))
+                }).collect();
+                a.open_menu(items);
+            });
+        });
+    }
+
+    // ---- the config that was there before ----
+
+    pub fn name_config(&mut self) {
+        self.ask("Name this config", "My config", "Add", |a, name| a.edit(move |c| c.adopt_config(&name)));
+    }
+
+    pub fn rename_config(&mut self, id: &str, name: &str) {
+        let id = id.to_string();
+        self.ask("Rename config", name, "Rename", move |a, name| {
+            let id = id.clone();
+            a.edit(move |c| c.rename_config(&id, &name));
+        });
+    }
+
+    pub fn restore_original(&mut self) {
+        if !self.survey.custom_base {
+            return self.edit(|c| c.restore_config());
+        }
+        if let Err(e) = self.core.check_closed() {
+            return self.alert(&e);
+        }
+        self.confirm("Your gameinfo.gi was already custom, so only Steam has Valve's original. Let Steam check the game files? Your mods stay.", "Open Steam", |a| {
+            if !sys::open(format!("steam://validate/{}", steam::APP_ID)) {
+                a.alert("Couldn't open Steam. In Steam: Deadlock, Properties, Installed Files, Verify");
+            }
+        });
+    }
+
+    /// Turns a config on, with a warning where one is due.
+    pub fn use_config(&mut self, id: &str, outdated: bool) {
+        let id = id.to_string();
+        let warn = if self.survey.custom_base {
+            Some("Your gameinfo.gi was already custom. Settings this config doesn't set will stay from the old one. Use it?")
+        } else if outdated {
+            Some("This config is older than your game version and may not work well. Use it?")
+        } else {
+            None
+        };
+        match warn {
+            Some(text) => self.confirm(text, "Use", move |a| {
+                let id = id.clone();
+                a.edit(move |c| c.use_config(&id));
+            }),
+            None => self.edit(move |c| c.use_config(&id)),
+        }
     }
 
     // ---- adding files ----
@@ -287,7 +383,10 @@ impl App {
                 sys::open(&url);
             }));
         }
-        if m.gb.is_some() {
+        if m.gb.is_none() {
+            let i = id.to_string();
+            add("Link to GameBanana", act(move |a| a.link_menu(&i)));
+        } else {
             let i = id.to_string();
             add("Change file", act(move |a| a.change_file(&i)));
         }
