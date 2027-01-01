@@ -263,7 +263,7 @@ impl App {
             let n = R::new(pad, view.y, body.w - pad * 2, self.p(28));
             let rad = self.p(4);
             self.canvas.round(n, rad, th().warn_bg);
-            let label = format!("{}: {}", if self.survey.managed { "Mods from another manager" } else { "Unknown mods in the game folder" }, self.survey.unknown.len());
+            let label = format!("{}: {}", if self.survey.managed { "Mods from another manager" } else { "Mods already in the game folder" }, self.survey.unknown.len());
             self.canvas.text(R::new(n.x + pad, n.y, n.w, n.h), &label, Font::Normal, th().warn, Align::Left);
             let all = if self.survey.managed { "Copy to library" } else { "Add all" };
             let bw = self.text_width(all);
@@ -290,7 +290,7 @@ impl App {
         let paks = self.core.pak_numbers();
         self.canvas.clip(view);
         // Mods already in the game that the library doesn't know come first.
-        let strange: Vec<(usize, String, String)> = self.survey.unknown.iter().enumerate().map(|(n, u)| (n, u.guess.clone(), u.pak.clone())).filter(|(_, g, p)| format!("unknown {g} {p}").to_lowercase().contains(&filter)).collect();
+        let strange: Vec<(usize, String, String)> = self.survey.unknown.iter().enumerate().map(|(n, u)| (n, u.known.as_ref().map_or(format!("Unknown: {}", u.guess), |k| k.name.clone()), u.pak.clone())).filter(|(_, g, p)| format!("{g} {p}").to_lowercase().contains(&filter)).collect();
         for (line, (n, guess, pak)) in strange.iter().enumerate() {
             let r = R::new(view.x, view.y + line as i32 * row - self.scroll, view.w, row);
             if r.y + r.h < view.y || r.y > view.y + view.h {
@@ -318,7 +318,7 @@ impl App {
             self.canvas.text(R::new(end - self.p(50), r.y, self.p(50), row), pak, Font::Small, th().dim, Align::Right);
             end -= self.p(60);
             let nx = r.x + pad + self.p(42);
-            self.canvas.text(R::new(nx, r.y, end - nx, row), &format!("Unknown: {guess}"), Font::Normal, th().text, Align::Left);
+            self.canvas.text(R::new(nx, r.y, end - nx, row), guess, Font::Normal, th().text, Align::Left);
         }
         let skip = strange.len() as i32;
         for (n, (pos, id, on)) in list.iter().enumerate() {

@@ -5,6 +5,7 @@ pub mod gamebanana;
 pub mod gameinfo;
 pub mod heroes;
 pub mod import;
+pub mod lookup;
 pub mod model;
 pub mod perf;
 pub mod share;

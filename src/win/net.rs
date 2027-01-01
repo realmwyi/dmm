@@ -1,6 +1,6 @@
 //! HTTPS through WinHTTP, which Windows already ships.
 use super::sys::{from_wide, wide};
-use dmm::gamebanana as gb;
+use dmm::{gamebanana as gb, lookup};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -102,9 +102,9 @@ impl Reply {
 }
 
 /// Asks one address, without following redirects.
-fn ask(url: &str, have: u64) -> Result<Reply, String> {
+fn ask(url: &str, have: u64, body: Option<&str>) -> Result<Reply, String> {
     let (secure, rest) = match url.split_once("://") {
-        Some(("https", r)) if gb::trusted(url) => (true, r),
+        Some(("https", r)) if gb::trusted(url) || (body.is_some() && url == lookup::URL) => (true, r),
         // Plain http only for a test server on this computer.
         Some(("http", r)) if local(url) => (false, r),
         _ => return Err("Refused a link that leads away from GameBanana".into()),
@@ -124,14 +124,20 @@ fn ask(url: &str, have: u64) -> Result<Reply, String> {
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 30_000);
         let connection = Handle::new(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
         let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
-        let request = Handle::new(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(format!("/{path}")).as_ptr(), null(), null(), null(), flags))?;
-        let off = WINHTTP_DISABLE_REDIRECTS;
+        let request = Handle::new(WinHttpOpenRequest(connection.0, wide(if body.is_some() { "POST" } else { "GET" }).as_ptr(), wide(format!("/{path}")).as_ptr(), null(), null(), null(), flags))?;
+        // The lookup's connection is closed after each answer, never shared.
+        let off = WINHTTP_DISABLE_REDIRECTS | if body.is_some() { WINHTTP_DISABLE_KEEP_ALIVE } else { 0 };
         if WinHttpSetOption(request.0, WINHTTP_OPTION_DISABLE_FEATURE, (&off as *const u32).cast(), 4) == 0 {
             return Err("Couldn't set up a safe connection".into());
         }
-        let range = wide(format!("Range: bytes={have}-"));
-        let (headers, len) = if have > 0 { (range.as_ptr(), range.len() as u32 - 1) } else { (null(), 0) };
-        if WinHttpSendRequest(request.0, headers, len, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+        let header = match body {
+            Some(_) => wide("Content-Type: application/json"),
+            None => wide(format!("Range: bytes={have}-")),
+        };
+        let (headers, len) = if have > 0 || body.is_some() { (header.as_ptr(), header.len() as u32 - 1) } else { (null(), 0) };
+        let body = body.unwrap_or("").as_bytes();
+        let data = if body.is_empty() { null() } else { body.as_ptr().cast() };
+        if WinHttpSendRequest(request.0, headers, len, data, body.len() as u32, body.len() as u32, 0) == 0 || WinHttpReceiveResponse(request.0, null_mut()) == 0 {
             return Err(offline());
         }
         let mut reply = Reply { request, _connection: connection, _session: session, status: 0 };
@@ -142,7 +148,7 @@ fn ask(url: &str, have: u64) -> Result<Reply, String> {
 
 fn stream(url: &str, have: u64, out: &mut dyn Sink, limit: u64, wait: &mut dyn FnMut(usize), progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<bool, String> {
     let mut at = url.to_string();
-    let mut reply = ask(&at, have)?;
+    let mut reply = ask(&at, have, None)?;
     // Every stop on the way is checked before it is contacted.
     for _ in 0..6 {
         if !matches!(reply.status, 301 | 302 | 303 | 307 | 308) {
@@ -155,7 +161,7 @@ fn stream(url: &str, have: u64, out: &mut dyn Sink, limit: u64, wait: &mut dyn F
         } else {
             next
         };
-        reply = ask(&next, have)?;
+        reply = ask(&next, have, None)?;
         at = next;
     }
     unsafe {
@@ -205,4 +211,23 @@ pub fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
 
 pub fn json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&get(url, 8 << 20)?).map_err(|_| "GameBanana sent an unreadable answer".into())
+}
+
+/// Sends a short question and reads the answer. Redirects aren't followed.
+pub fn post(url: &str, body: &str) -> Result<serde_json::Value, String> {
+    let reply = ask(url, 0, Some(body))?;
+    if reply.status != 200 {
+        return Err(format!("The server answered with error {}", reply.status));
+    }
+    let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
+    loop {
+        let mut n = 0u32;
+        if unsafe { WinHttpReadData(reply.request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) } == 0 || out.len() > 1 << 20 {
+            return Err("The answer was interrupted".into());
+        }
+        if n == 0 {
+            return serde_json::from_slice(&out).map_err(|_| "The lookup sent an unreadable answer".into());
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
 }

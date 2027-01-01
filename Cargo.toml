@@ -1,6 +1,6 @@
 [package]
 name = "dmm"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 
 [dependencies]
@@ -11,6 +11,7 @@ png = "0.18.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["bzip2", "ppmd"] }
+sha2 = "0.11.3"
 unrar = "=0.5.8"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 zune-core = "0.5.6"

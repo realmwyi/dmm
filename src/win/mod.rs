@@ -105,6 +105,8 @@ pub struct App {
     pub hwnd: HWND,
     pub canvas: Canvas,
     pub api: String,
+    /// Files that were there before have had their lookup this run.
+    pub looked: bool,
     pub tab: Tab,
     pub hits: Vec<(R, Act)>,
     /// Rows that can be dragged or right-clicked: (area, mod id, load position).
@@ -421,6 +423,7 @@ pub fn run() {
             hwnd,
             canvas,
             api,
+            looked: false,
             tab: Tab::Mods,
             hits: Vec::new(),
             rows: Vec::new(),

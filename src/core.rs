@@ -152,6 +152,10 @@ pub struct Unknown {
     pub pak: String,
     /// What it seems to be, such as "Haze skin".
     pub guess: String,
+    pub main: Option<PathBuf>,
+    /// Tells its contents apart, whatever the file is called.
+    pub print: String,
+    pub known: Option<Known>,
     /// How many game files it replaces.
     pub changes: usize,
     pub size: u64,
@@ -731,10 +735,14 @@ impl Core {
     pub fn unknown(&mut self) -> Vec<Unknown> {
         let groups = group_paks(self.foreign());
         groups.into_iter().map(|((_, pak), files)| {
-            let main = files.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none());
-            let inside = main.map(|m| self.entries_of(m)).unwrap_or_default();
+            let main = files.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none()).cloned();
+            let inside = main.as_ref().map(|m| self.entries_of(m)).unwrap_or_default();
             let paths: Vec<String> = inside.iter().map(|f| f.0.clone()).collect();
+            let print = print(&inside);
             Unknown {
+                known: self.state.known.get(&print).cloned(),
+                print,
+                main,
                 guess: if paths.is_empty() { "Damaged file".into() } else { heroes::describe(&paths) },
                 changes: paths.len(),
                 size: files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum(),
@@ -742,6 +750,13 @@ impl Core {
                 files,
             }
         }).collect()
+    }
+
+    /// Keeps what a lookup found. It isn't done again once `finished`.
+    pub fn learn(&mut self, found: Vec<(String, Known)>, finished: bool) -> Result<()> {
+        self.state.known.extend(found);
+        self.state.lookups = if finished { LOOKUPS } else { self.state.lookups.saturating_add(1) };
+        self.save()
     }
 
     fn desired(&self) -> Result<Vec<Deployed>> {
@@ -947,12 +962,21 @@ impl Core {
                         let named: Vec<_> = group.iter().map(|f| (f.clone(), name_of(f))).collect();
                         let staged = stage_files(&self.data, &base, &named)?;
                         taken.mods += 1;
-                        let paths: Vec<String> = self.entries_of(main).iter().map(|f| f.0.clone()).collect();
+                        let inside = self.entries_of(main);
+                        let known = self.state.known.get(&print(&inside)).cloned();
+                        let paths: Vec<String> = inside.iter().map(|f| f.0.clone()).collect();
                         let label = match name.map(str::trim).filter(|n| !n.is_empty()) {
                             Some(n) => n.to_string(),
-                            None => format!("{} ({base})", heroes::describe(&paths)),
+                            None => match &known {
+                                Some(k) => k.name.clone(),
+                                None => format!("{} ({base})", heroes::describe(&paths)),
+                            },
                         };
-                        self.add(staged, Some(label), None, None, false)?
+                        let id = self.add(staged, Some(label), None, known.as_ref().map(|k| k.gb.clone()), false)?;
+                        if let (Some(m), Some(k)) = (self.state.mods.get_mut(&id), known) {
+                            m.about = k.about;
+                        }
+                        id
                     }
                 };
                 if !managed {
@@ -1007,6 +1031,11 @@ impl Core {
 pub struct Taken {
     pub mods: usize,
     pub skipped: Vec<String>,
+}
+
+/// A short fingerprint of what a VPK holds.
+fn print(inside: &[(String, u32)]) -> String {
+    hash(&inside.iter().map(|(path, crc)| format!("{path} {crc:08x}\n")).collect::<String>())
 }
 
 /// Each main file with its parts, by folder and pak name.

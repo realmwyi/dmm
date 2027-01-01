@@ -797,6 +797,42 @@ fn first_run_with_mods_already_in_the_game() {
 }
 
 #[test]
+fn identified_mods_are_added_with_their_page() {
+    use dmm::{lookup, model};
+    let s = Sandbox::new("lookup");
+    fs::create_dir_all(s.addons()).unwrap();
+    for (n, paths) in [("pak01_dir.vpk", ["sounds/a.vsnd_c"]), ("pak02_dir.vpk", ["sounds/b.vsnd_c"])] {
+        fs::write(s.addons().join(n), vpk::build(&paths)).unwrap();
+    }
+    fs::write(s.root.join("abc"), "abc").unwrap();
+    assert_eq!(lookup::sha256(&s.root.join("abc")).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    let read = |t: &str| lookup::answer(&serde_json::from_str(t).unwrap());
+    let found = read(r#"[{"matchedVpk":{"submissionType":"sound","submissionId":"77","fileId":"5","mod":{"remoteId":"snd-77","name":"Bell"}},"match":{"certainty":100,"matchType":"sha256"}}]"#).unwrap().unwrap();
+    assert_eq!(found, lookup::Found { kind: "Sound", id: 77, file: Some(5), name: "Bell".into() });
+    let old = read(r#"[{"matchedVpk":{"submissionType":null,"submissionId":null,"fileId":null,"mod":{"remoteId":"12","name":"X"}},"match":{"matchType":"sha256"}}]"#).unwrap().unwrap();
+    assert_eq!((old.kind, old.id, old.file), ("Mod", 12, None));
+    assert_eq!(read(r#"[{"matchedVpk":{"submissionType":"mod","submissionId":"1"},"match":{"certainty":70,"matchType":"fastHashAndSize"}}]"#), Ok(None));
+    assert_eq!(read("[]"), Ok(None));
+    assert!(read(r#"{"error":1}"#).is_err());
+
+    let mut c = s.core();
+    c.check_game().unwrap();
+    let print = c.survey().unknown[0].print.clone();
+    c.learn(Vec::new(), false).unwrap();
+    assert_eq!(c.state.lookups, 1, "no answer: another try next time");
+    let known = model::Known { name: "Bell".into(), about: "Ding".into(), gb: model::Source { kind: "Sound".into(), id: 77, ..Default::default() } };
+    c.learn(vec![(print, known.clone())], true).unwrap();
+    assert_eq!(c.state.lookups, model::LOOKUPS);
+    let v = c.survey();
+    assert_eq!((v.unknown[0].known.as_ref(), v.unknown[1].known.as_ref()), (Some(&known), None));
+    c.take_over().unwrap();
+    let m = c.state.mods.values().find(|m| m.name == "Bell").unwrap();
+    assert_eq!((m.about.as_str(), m.gb.as_ref()), ("Ding", Some(&known.gb)));
+    assert!(c.state.mods.values().any(|m| m.name == "Sounds (pak02)" && m.gb.is_none()));
+}
+
+#[test]
 fn reads_gamebanana_answers() {
     let v = serde_json::json!({"_aMetadata": {"_bIsComplete": false}, "_aRecords": [
         {"_idRow": 1, "_sModelName": "Mod", "_sName": "Skin", "_aSubmitter": {"_sName": "me"},

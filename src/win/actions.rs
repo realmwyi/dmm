@@ -3,8 +3,8 @@ use super::downloads::{Got, CANCELLED};
 use super::{act, img, net, sys, window_text, Act, App, Detail, Menu, Tab};
 use dmm::core::{stage, Core, Staged};
 use dmm::gamebanana as gb;
-use dmm::model::{Place, Settings, Source};
-use dmm::{heroes, import, share, steam};
+use dmm::model::{Known, Place, Settings, Source, LOOKUPS};
+use dmm::{heroes, import, lookup, share, steam};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,23 @@ fn newest(files: &[gb::File]) -> u64 {
 }
 
 /// What to put under a mod's name.
+/// Fills in a found mod from its GameBanana page.
+fn known(api: &str, f: lookup::Found) -> Known {
+    let page = net::json(&gb::profile_url(api, f.kind, f.id)).and_then(|v| gb::parse_page(f.kind, &v)).ok();
+    let gb = match (&page, f.file) {
+        (Some(p), Some(id)) => match p.files.iter().find(|x| x.id == id) {
+            Some(x) => source(f.kind, f.id, x),
+            // Its file was taken down, so whatever is there now is newer.
+            None => Source { kind: f.kind.into(), id: f.id, file_id: id, ..Default::default() },
+        },
+        // Without knowing the file, only what comes after today is an update.
+        _ => Source { kind: f.kind.into(), id: f.id, file_id: f.file.unwrap_or(0), file_date: dmm::util::now(), ..Default::default() },
+    };
+    let name = page.as_ref().map(|p| p.item.name.clone()).filter(|n| !n.is_empty()).unwrap_or(f.name);
+    let name = if name.is_empty() { format!("{} {}", f.kind, f.id) } else { name.chars().take(120).collect() };
+    Known { name, about: page.as_ref().map(about).unwrap_or_default(), gb }
+}
+
 fn about(page: &gb::Page) -> String {
     gb::blurb(if page.summary.trim().is_empty() { &page.body } else { &page.summary })
 }
@@ -79,6 +96,8 @@ impl App {
                         if a.core.game().is_err() {
                             a.confirm("Deadlock wasn't found. Choose its folder?", "Choose", |a| a.choose_game());
                         } else if offer {
+                            // The import knows its own mods.
+                            a.looked = true;
                             a.confirm("Import your Deadlock Mod Manager library?", "Import", |a| a.import_dmm());
                         }
                     }
@@ -99,11 +118,51 @@ impl App {
     }
 
     fn check_game(&mut self, check: impl FnOnce(&mut Core) -> dmm::Result<Option<String>> + Send + 'static) {
-        self.change(check, |a, r| match r {
-            Ok(Some(note)) => a.alert(&note),
-            Ok(None) => {}
-            // Shown quietly: it retries on the next focus and before Play.
-            Err(e) => a.status = e,
+        self.change(check, |a, r| {
+            match r {
+                Ok(Some(note)) => a.alert(&note),
+                Ok(None) => {}
+                // Shown quietly: it retries on the next focus and before Play.
+                Err(e) => a.status = e,
+            }
+            a.identify();
+        });
+    }
+
+    /// Finds the names of mods that were in the game before this app. Happens
+    /// on the first run only, or the next ones if the server didn't answer.
+    fn identify(&mut self) {
+        if self.looked || self.core.state.lookups >= LOOKUPS || self.core.game().is_err() {
+            return;
+        }
+        self.looked = true;
+        let files: Vec<(String, PathBuf)> = self.survey.unknown.iter().filter(|u| u.changes > 0 && u.known.is_none()).filter_map(|u| Some((u.print.clone(), u.main.clone()?))).collect();
+        if files.is_empty() {
+            return self.edit(|c| c.learn(Vec::new(), true));
+        }
+        let api = self.api.clone();
+        let url = std::env::var("DMM_LOOKUP").ok().filter(|u| u.starts_with("http://127.0.0.1:")).unwrap_or_else(|| lookup::URL.into());
+        self.task("Identifying mods on deadlockmods.app", move |_| {
+            let (mut found, mut finished) = (Vec::new(), true);
+            for (print, file) in files {
+                // A file that can't be read stays unknown.
+                let Ok(sum) = lookup::sha256(&file) else { continue };
+                match net::post(&url, &lookup::question(&sum)).and_then(|v| lookup::answer(&v)) {
+                    Ok(Some(f)) => found.push((print, f)),
+                    Ok(None) => {}
+                    Err(_) => {
+                        finished = false;
+                        break;
+                    }
+                }
+            }
+            let found: Vec<_> = found.into_iter().map(|(print, f)| (print, known(&api, f))).collect();
+            (found, finished)
+        }, |a, (found, finished)| {
+            if !found.is_empty() {
+                a.status = format!("Mods identified: {}", found.len());
+            }
+            a.edit(move |c| c.learn(found, finished));
         });
     }
 
@@ -184,13 +243,13 @@ impl App {
     pub fn explain_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n) else { return };
         let who = if self.survey.managed { "Another mod manager put it there." } else { "It was there before, or was added by hand." };
-        let text = format!("{}_dir.vpk isn't from this app. {who}\nLooks like: {}\nGame files it changes: {}\nSize: {:.1} MB", u.pak, u.guess, u.changes, u.size as f64 / 1_048_576.0);
+        let text = format!("{}_dir.vpk isn't from this app. {who}\n{}\nGame files it changes: {}\nSize: {:.1} MB", u.pak, u.known.as_ref().map_or(format!("Looks like: {}", u.guess), |k| format!("On GameBanana: {}", k.name)), u.changes, u.size as f64 / 1_048_576.0);
         self.alert(&text);
     }
 
     pub fn add_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n).cloned() else { return };
-        self.ask("Name this mod", &format!("{} ({})", u.guess, u.pak), "Add", move |a, name| {
+        self.ask("Name this mod", &u.known.as_ref().map_or(format!("{} ({})", u.guess, u.pak), |k| k.name.clone()), "Add", move |a, name| {
             let files = u.files.clone();
             a.change(move |c| c.adopt(files, false, Some(&name)), |a, r| match r {
                 Ok(t) if !t.skipped.is_empty() => a.alert(&format!("Couldn't add {}", lines(&t.skipped))),
