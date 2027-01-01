@@ -6,11 +6,11 @@ mod net;
 mod sys;
 mod views;
 
-use dmm::core::Core;
+use dmm::core::{Core, Survey};
 use dmm::gamebanana as gb;
 use gfx::{Canvas, R};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -31,12 +31,15 @@ const WM_START: u32 = WM_APP + 2;
 const TIMER_WATCH: usize = 1;
 const TIMER_SEARCH: usize = 2;
 const TIMER_MEASURE: usize = 3;
+const TIMER_BUSY: usize = 4;
 
 pub type Act = Rc<dyn Fn(&mut App)>;
 pub fn act(f: impl Fn(&mut App) + 'static) -> Act {
     Rc::new(f)
 }
 type Done = Box<dyn FnOnce(&mut App) + Send>;
+/// A change to the library, and what to do on screen once it is finished.
+type Change = Box<dyn FnOnce(&mut Core) -> Done + Send>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
@@ -55,7 +58,8 @@ pub struct Menu {
 
 pub struct Dialog {
     pub text: String,
-    pub input: bool,
+    /// Starting text when it asks for some.
+    pub input: Option<String>,
     /// The first is the main one, triggered by Enter.
     pub buttons: Vec<(String, Act)>,
 }
@@ -107,16 +111,23 @@ pub struct App {
     pub max_scroll: i32,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
+    /// Shown one after another, so none is lost.
+    dialogs: VecDeque<Dialog>,
     pub status: String,
+    /// What the jobs the player waits for are doing.
     pub busy: Option<String>,
-    pub jobs: u32,
+    tasks: u32,
+    changes: VecDeque<Change>,
+    /// When the change being made started.
+    changing: Option<std::time::Instant>,
+    closing: bool,
+    /// Mods being installed or updated, so a second click does nothing.
+    pub pending: HashSet<String>,
     pub search: HWND,
     pub input: HWND,
     pub drag: Option<Drag>,
     pub updates: HashMap<String, Vec<gb::File>>,
-    pub conflicts: BTreeMap<String, Vec<String>>,
-    pub foreign: usize,
-    pub running: bool,
+    pub survey: Survey,
     /// When gameinfo.gi was last seen changed, to notice game updates.
     pub stamp: Option<std::time::SystemTime>,
     pub browse: Browse,
@@ -153,38 +164,42 @@ impl App {
         self.later.push(Box::new(f));
     }
 
-    /// Shows the error of a failed change and refreshes what is on screen.
-    pub fn run<T>(&mut self, r: dmm::Result<T>) -> Option<T> {
-        let out = r.map_err(|e| self.alert(&e)).ok();
-        self.refresh();
-        out
+    fn show(&mut self, d: Dialog) {
+        self.dialogs.push_back(d);
+        self.next_dialog();
+    }
+
+    fn next_dialog(&mut self) {
+        if self.dialog.is_none() {
+            self.dialog = self.dialogs.pop_front();
+            if self.dialog.is_some() {
+                self.menu = None;
+            }
+            if let Some(text) = self.dialog.as_ref().and_then(|d| d.input.as_ref()) {
+                unsafe {
+                    SetWindowTextW(self.input, wide(text).as_ptr());
+                    // EM_SETSEL: select the old text so typing replaces it.
+                    SendMessageW(self.input, 0x00B1, 0, -1);
+                }
+            }
+        }
+        self.redraw();
     }
 
     pub fn alert(&mut self, text: &str) {
-        self.menu = None;
-        self.dialog = Some(Dialog { text: text.to_string(), input: false, buttons: vec![("OK".into(), act(|_| {}))] });
-        self.redraw();
+        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![("OK".into(), act(|_| {}))] });
     }
 
     pub fn confirm(&mut self, text: &str, yes: &str, f: impl Fn(&mut App) + 'static) {
-        self.menu = None;
-        self.dialog = Some(Dialog { text: text.to_string(), input: false, buttons: vec![(yes.to_string(), act(f)), ("Cancel".into(), act(|_| {}))] });
-        self.redraw();
+        self.show(Dialog { text: text.to_string(), input: None, buttons: vec![(yes.to_string(), act(f)), ("Cancel".into(), act(|_| {}))] });
     }
 
     pub fn ask(&mut self, text: &str, initial: &str, yes: &str, f: impl Fn(&mut App, String) + 'static) {
-        self.menu = None;
-        unsafe {
-            SetWindowTextW(self.input, wide(initial).as_ptr());
-            // EM_SETSEL: select the old text so typing replaces it.
-            SendMessageW(self.input, 0x00B1, 0, -1);
-        }
         let ok = act(move |a: &mut App| {
             let text = window_text(a.input);
             f(a, text);
         });
-        self.dialog = Some(Dialog { text: text.to_string(), input: true, buttons: vec![(yes.to_string(), ok), ("Cancel".into(), act(|_| {}))] });
-        self.redraw();
+        self.show(Dialog { text: text.to_string(), input: Some(initial.to_string()), buttons: vec![(yes.to_string(), ok), ("Cancel".into(), act(|_| {}))] });
     }
 
     pub fn press(&mut self, button: usize) {
@@ -192,31 +207,88 @@ impl App {
         if let Some((_, f)) = d.buttons.get(button) {
             f(self);
         }
-        self.redraw();
+        self.next_dialog();
     }
 
-    pub fn refresh(&mut self) {
-        self.running = self.core.game_running();
-        self.conflicts = self.core.conflicts();
-        self.foreign = self.core.foreign().len();
-        self.redraw();
+    /// Changes the library or the game folder off the UI thread, one change at
+    /// a time and in order. Nothing else may write to `core`.
+    pub fn change<T: Send + 'static>(&mut self, work: impl FnOnce(&mut Core) -> dmm::Result<T> + Send + 'static, done: impl FnOnce(&mut App, dmm::Result<T>) + Send + 'static) {
+        self.changes.push_back(Box::new(move |c| {
+            let out = work(c);
+            Box::new(move |a: &mut App| done(a, out))
+        }));
+        self.next_change();
+    }
+
+    /// A change that only has something to say when it fails.
+    pub fn edit(&mut self, work: impl FnOnce(&mut Core) -> dmm::Result<()> + Send + 'static) {
+        self.change(work, |a, r| {
+            if let Err(e) = r {
+                a.alert(&e);
+            }
+        });
+    }
+
+    fn next_change(&mut self) {
+        if self.changing.is_some() {
+            return;
+        }
+        let Some(change) = self.changes.pop_front() else { return };
+        self.changing = Some(std::time::Instant::now());
+        // Only changes that take a while are worth a word.
+        unsafe { SetTimer(self.hwnd, TIMER_BUSY, 300, None) };
+        let report = self.reporter();
+        let mut core = self.core.clone();
+        std::thread::spawn(move || {
+            let done = change(&mut core);
+            let survey = core.survey();
+            report.send(Box::new(move |a: &mut App| {
+                a.core = core;
+                a.survey = survey;
+                a.stamp = a.gameinfo_stamp();
+                a.changing = None;
+                unsafe { KillTimer(a.hwnd, TIMER_BUSY) };
+                done(a);
+                a.next_change();
+                if a.closing && a.changing.is_none() {
+                    unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0) };
+                }
+            }));
+        });
+    }
+
+    /// The line to show while the player waits for something.
+    pub fn working(&self) -> Option<&str> {
+        let slow = self.changing.is_some_and(|t| t.elapsed().as_millis() >= 250);
+        self.busy.as_deref().or(slow.then_some("Applying changes"))
+    }
+
+    fn reporter(&self) -> Reporter {
+        Reporter { tx: self.tx.clone(), hwnd: self.hwnd as isize }
     }
 
     /// Runs `work` off the UI thread, then `done` back on it.
     pub fn job<T: Send + 'static>(&mut self, work: impl FnOnce(&Reporter) -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
-        let report = Reporter { tx: self.tx.clone(), hwnd: self.hwnd as isize };
-        self.jobs += 1;
+        let report = self.reporter();
         std::thread::spawn(move || {
             let out = work(&report);
-            report.send(Box::new(move |a: &mut App| {
-                a.jobs -= 1;
-                if a.jobs == 0 {
-                    a.busy = None;
-                }
-                done(a, out);
-            }));
+            report.send(Box::new(move |a: &mut App| done(a, out)));
         });
         self.redraw();
+    }
+
+    /// A job the player waits for, named in the status line.
+    pub fn task<T: Send + 'static>(&mut self, label: &str, work: impl FnOnce(&Reporter) -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+        self.busy = Some(label.to_string());
+        self.status.clear();
+        self.tasks += 1;
+        self.job(work, move |a, out| {
+            a.tasks -= 1;
+            if a.tasks == 0 {
+                a.busy = None;
+            }
+            done(a, out);
+        });
     }
 
     fn drain(&mut self) {
@@ -342,14 +414,17 @@ pub fn run() {
             dialog: None,
             status: String::new(),
             busy: None,
-            jobs: 0,
+            dialogs: VecDeque::new(),
+            tasks: 0,
+            changes: VecDeque::new(),
+            changing: None,
+            closing: false,
+            pending: HashSet::new(),
             search,
             input,
             drag: None,
             updates: HashMap::new(),
-            conflicts: BTreeMap::new(),
-            foreign: 0,
-            running: false,
+            survey: Survey::default(),
             stamp: None,
             browse: Browse { items: Vec::new(), page: 0, more: false, loading: false, error: None, kind: "Mod", category: None, hero: None, sort: gb::Sort::Popular, categories: Vec::new(), heroes: Vec::new(), detail: None, configs: false, seq: 0, started: false },
             thumbs: HashMap::new(),
@@ -392,7 +467,9 @@ impl App {
     /// Returns true when the key was used.
     fn key(&mut self, vk: u16) -> bool {
         if vk == VK_ESCAPE {
-            if self.menu.take().is_none() && self.dialog.take().is_none() {
+            if self.dialog.take().is_some() {
+                self.next_dialog();
+            } else if self.menu.take().is_none() {
                 self.browse.detail = None;
             }
         } else if vk == VK_RETURN && self.dialog.is_some() {
@@ -411,7 +488,7 @@ impl App {
         unsafe { SetFocus(self.hwnd) };
         self.mouse = (x, y);
         let hit = self.hits.iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1.clone());
-        if let Some(menu) = self.menu.take() {
+        if let Some(menu) = self.menu.take().filter(|_| self.dialog.is_none()) {
             // A click outside an open menu only closes it.
             if self.menu_contains(&menu, x, y) {
                 if let Some(f) = hit {
@@ -445,8 +522,7 @@ impl App {
         if d.moving && window_text(self.search).is_empty() {
             if let Some((to, _)) = self.drop_target() {
                 let from = self.core.profile().mods.iter().position(|e| e.id == d.id).unwrap_or(0);
-                let r = self.core.reorder(&d.id, if to > from { to - 1 } else { to });
-                self.run(r);
+                self.edit(move |c| c.reorder(&d.id, if to > from { to - 1 } else { to }));
             }
         }
         self.redraw();
@@ -561,19 +637,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_START => with(|a| a.start()),
         WM_ACTIVATEAPP => {
             if wp != 0 {
-                with(|a| a.check_game());
+                with(|a| a.watch_game());
             }
             None
         }
+        // Finish a change before closing.
+        WM_CLOSE if with(|a| {
+            a.closing = a.changing.is_some();
+            a.closing
+        }) == Some(true) => Some(()),
         WM_TIMER => {
             match wp {
                 TIMER_WATCH => {
                     with(|a| {
-                        let running = a.core.game_running();
-                        if running != a.running || a.gameinfo_stamp() != a.stamp {
-                            a.check_game();
+                        if a.changing.is_none() && (a.core.game_running() != a.survey.running || a.gameinfo_stamp() != a.stamp) {
+                            a.watch_game();
                         }
                     });
+                }
+                TIMER_BUSY => {
+                    KillTimer(hwnd, TIMER_BUSY);
+                    with(|a| a.redraw());
                 }
                 TIMER_SEARCH => {
                     KillTimer(hwnd, TIMER_SEARCH);

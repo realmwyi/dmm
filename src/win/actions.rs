@@ -1,6 +1,6 @@
 //! What the buttons do.
 use super::{act, img, net, sys, window_text, Act, App, Detail, Menu, Reporter, Tab};
-use dmm::core::{stage, Staged};
+use dmm::core::{stage, Core, Staged};
 use dmm::gamebanana as gb;
 use dmm::model::Source;
 use dmm::{heroes, import, share, steam};
@@ -71,28 +71,44 @@ fn file_label(f: &gb::File) -> String {
 
 impl App {
     pub fn start(&mut self) {
-        if self.core.game().is_err() {
-            if let Some(game) = sys::steam_roots().iter().find_map(|r| steam::find_game(r)) {
-                let r = self.core.set_game(&game);
-                self.run(r);
-            }
-        }
+        // Leftovers of an interrupted run, listed before anything new starts.
+        let junk = self.core.leftovers();
+        self.job(move |_| junk.iter().for_each(|p| drop(std::fs::remove_dir_all(p))), |_, _| {});
         let roots: Vec<PathBuf> = ["DMM_APPDATA", "LOCALAPPDATA", "APPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
-        self.dmm_dirs = import::find(&roots);
-        self.check_game();
-        if self.core.game().is_err() {
-            if self.dialog.is_none() {
-                self.confirm("Deadlock wasn't found. Choose its folder?", "Choose", |a| a.choose_game());
-            }
-        } else if !self.dmm_dirs.is_empty() && !self.core.state.offered_import && self.core.state.mods.is_empty() {
-            self.core.state.offered_import = true;
-            let _ = self.core.save();
-            self.confirm("Import your Deadlock Mod Manager library?", "Import", |a| a.import_dmm());
-        }
-        // Files dropped onto the .exe or opened with it.
-        for f in std::env::args_os().skip(1).map(PathBuf::from).filter(|f| f.is_file()) {
-            self.open_file(f);
-        }
+        self.change(
+            move |c| {
+                if c.game().is_err() {
+                    if let Some(game) = sys::steam_roots().iter().find_map(|r| steam::find_game(r)) {
+                        c.set_game(&game)?;
+                    }
+                }
+                let dirs = import::find(&roots);
+                let offer = c.game().is_ok() && !dirs.is_empty() && !c.state.offered_import && c.state.mods.is_empty();
+                if offer {
+                    c.state.offered_import = true;
+                    c.save()?;
+                }
+                Ok((dirs, offer))
+            },
+            |a, r| {
+                match r {
+                    Ok((dirs, offer)) => {
+                        a.dmm_dirs = dirs;
+                        if a.core.game().is_err() {
+                            a.confirm("Deadlock wasn't found. Choose its folder?", "Choose", |a| a.choose_game());
+                        } else if offer {
+                            a.confirm("Import your Deadlock Mod Manager library?", "Import", |a| a.import_dmm());
+                        }
+                    }
+                    Err(e) => a.alert(&e),
+                }
+                // Files dropped onto the .exe or opened with it.
+                for f in std::env::args_os().skip(1).map(PathBuf::from).filter(|f| f.is_file()) {
+                    a.open_file(f);
+                }
+            },
+        );
+        self.check_game(|c| c.check_game());
     }
 
     pub fn gameinfo_stamp(&self) -> Option<std::time::SystemTime> {
@@ -100,33 +116,34 @@ impl App {
         std::fs::metadata(steam::gameinfo_path(game)).ok()?.modified().ok()
     }
 
-    pub fn check_game(&mut self) {
-        match self.core.check_game() {
-            Ok(Some(note)) => self.alert(&note),
+    fn check_game(&mut self, check: impl FnOnce(&mut Core) -> dmm::Result<Option<String>> + Send + 'static) {
+        self.change(check, |a, r| match r {
+            Ok(Some(note)) => a.alert(&note),
             Ok(None) => {}
             // Shown quietly: it retries on the next focus and before Play.
-            Err(e) => self.status = e,
-        }
-        self.stamp = self.gameinfo_stamp();
-        self.refresh();
+            Err(e) => a.status = e,
+        });
+    }
+
+    pub fn watch_game(&mut self) {
+        self.check_game(|c| c.watch_game());
     }
 
     pub fn play(&mut self) {
-        if self.core.game_running() {
-            return self.alert("Deadlock is already running");
-        }
-        if let Err(e) = self.core.game() {
-            return self.alert(&e);
-        }
-        let note = match self.core.check_game() {
-            Ok(note) => note,
-            Err(e) => return self.alert(&e),
-        };
-        self.refresh();
-        if let Some(note) = note {
-            return self.confirm(&format!("{note}. Play anyway?"), "Play", |a| a.launch());
-        }
-        self.launch();
+        self.change(
+            |c| {
+                if c.game_running() {
+                    return Err("Deadlock is already running".into());
+                }
+                c.game()?;
+                c.check_game()
+            },
+            |a, r| match r {
+                Ok(None) => a.launch(),
+                Ok(Some(note)) => a.confirm(&format!("{note}. Play anyway?"), "Play", |a| a.launch()),
+                Err(e) => a.alert(&e),
+            },
+        );
     }
 
     fn launch(&mut self) {
@@ -142,43 +159,42 @@ impl App {
         self.later(move || {
             if let Some(dir) = sys::pick_folder(hwnd as _, "Deadlock folder") {
                 super::with(|a| {
-                    let r = a.core.set_game(&dir);
-                    if a.run(r).is_some() {
-                        a.check_game();
-                    }
+                    a.edit(move |c| c.set_game(&dir));
+                    a.check_game(|c| c.check_game());
                 });
             }
         });
     }
 
     pub fn import_dmm(&mut self) {
-        match self.core.import_dmm(&self.dmm_dirs.clone()) {
-            Ok(r) => {
-                let mut text = format!("Imported mods: {}, profiles: {}", r.mods, r.profiles);
-                if !self.core.foreign().is_empty() {
-                    text.push_str("\nDMM's copies are still in the game. Use \"Add to library\" to move them out.");
-                }
-                if !r.skipped.is_empty() {
-                    text.push_str(&format!("\nSkipped:\n{}", r.skipped.iter().take(8).cloned().collect::<Vec<_>>().join("\n")));
-                }
-                // Switch to the first imported profile.
-                if r.profiles > 0 {
-                    let i = self.core.state.profiles.len() - r.profiles;
-                    if let Err(e) = self.core.switch_profile(i) {
-                        text.push_str(&format!("\n{e}"));
+        let dirs = self.dmm_dirs.clone();
+        self.change(
+            move |c| c.bring_over(&dirs),
+            |a, r| match r {
+                Ok(r) => {
+                    let mut text = if r.mods + r.profiles == 0 { "Nothing new to import".to_string() } else { format!("Imported mods: {}, profiles: {}", r.mods, r.profiles) };
+                    if !r.skipped.is_empty() {
+                        text.push_str(&format!("\nSkipped:\n{}", r.skipped.iter().take(8).cloned().collect::<Vec<_>>().join("\n")));
                     }
+                    a.alert(&text);
                 }
-                self.alert(&text);
-            }
-            Err(e) => self.alert(&e),
-        }
-        self.refresh();
+                Err(e) => a.alert(&e),
+            },
+        );
     }
 
     pub fn take_over(&mut self) {
-        self.confirm("Move these mods into the library? A backup is kept.", "Move", |a| {
-            let r = a.core.take_over();
-            a.run(r);
+        let managed = self.core.managed();
+        let text = if managed { "Copy these mods into the library and load them from here? The other manager's files stay as they are." } else { "Move these mods into the library? A backup is kept." };
+        self.confirm(text, if managed { "Copy" } else { "Move" }, move |a| {
+            if managed && !a.dmm_dirs.is_empty() && !a.core.state.mods.values().any(|m| !m.from.is_empty()) {
+                return a.import_dmm();
+            }
+            a.change(|c| c.take_over(), |a, r| match r {
+                Ok(t) if !t.skipped.is_empty() => a.alert(&format!("Couldn't add:\n{}", t.skipped.iter().take(8).cloned().collect::<Vec<_>>().join("\n"))),
+                Ok(_) => {}
+                Err(e) => a.alert(&e),
+            });
         });
     }
 
@@ -195,29 +211,44 @@ impl App {
             let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let made = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             let name = if name.eq_ignore_ascii_case("gameinfo") { "Config".to_string() } else { name };
-            let r = self.core.add_config(&path, &name, made);
-            self.tab = Tab::Perf;
-            self.run(r);
+            self.open_tab(Tab::Perf);
+            self.edit(move |c| c.add_config(&path, &name, made).map(|_| ()));
         } else {
             if let Err(e) = self.core.check_closed() {
                 return self.alert(&e);
             }
             let data = self.core.data.clone();
-            self.busy = Some("Unpacking".into());
-            self.job(move |_| stage(&data, &path), |a, staged| match staged {
-                Ok(staged) => {
-                    let pick = staged.units.len() > 1 && staged.units.iter().any(|u| !u.on);
-                    let r = a.core.add(staged, None, None, None, true);
-                    if let Some(id) = a.run(r) {
-                        a.tab = Tab::Mods;
+            self.task("Unpacking", move |_| stage(&data, &path), |a, staged| match staged {
+                Ok(staged) => a.add_staged(staged, None, None, None, None),
+                Err(e) => a.alert(&e),
+            });
+        }
+    }
+
+    /// Adds an unpacked mod, turns it on and shows it.
+    fn add_staged(&mut self, staged: Staged, name: Option<String>, hero: Option<String>, source: Option<Source>, pending: Option<String>) {
+        let pick = staged.units.iter().any(|u| !u.on);
+        let local = source.is_none();
+        self.change(
+            move |c| c.add(staged, name, hero, source, true),
+            move |a, r| {
+                if let Some(p) = pending {
+                    a.pending.remove(&p);
+                }
+                match r {
+                    Ok(id) => {
+                        a.status = format!("Installed {}", a.core.state.mods.get(&id).map_or("", |m| &m.name));
+                        if local {
+                            a.open_tab(Tab::Mods);
+                        }
                         if pick {
                             a.files_menu(&id);
                         }
                     }
+                    Err(e) => a.alert(&e),
                 }
-                Err(e) => a.alert(&e),
-            });
-        }
+            },
+        );
     }
 
     pub fn add_files(&mut self) {
@@ -245,15 +276,15 @@ impl App {
             let name = a.core.state.mods.get(&i).map(|m| m.name.clone()).unwrap_or_default();
             let i = i.clone();
             a.ask("Rename mod", &name, "Rename", move |a, name| {
-                let r = a.core.rename(&i, &name);
-                a.run(r);
+                let i = i.clone();
+                a.edit(move |c| c.rename(&i, &name));
             });
         }));
         for (label, to) in [("Move to top", 0), ("Move to bottom", usize::MAX)] {
             let i = id.to_string();
             add(label, act(move |a| {
-                let r = a.core.reorder(&i, to);
-                a.run(r);
+                let i = i.clone();
+                a.edit(move |c| c.reorder(&i, to));
             }));
         }
         let i = id.to_string();
@@ -271,17 +302,17 @@ impl App {
         if m.previous.is_some() {
             let i = id.to_string();
             add("Roll back", act(move |a| {
-                let r = a.core.rollback(&i);
+                let i = i.clone();
                 a.updates.remove(&i);
-                a.run(r);
+                a.edit(move |c| c.rollback(&i));
             }));
         }
         let (i, name) = (id.to_string(), m.name.clone());
         add("Delete", act(move |a| {
             let i = i.clone();
             a.confirm(&format!("Delete \"{name}\"?"), "Delete", move |a| {
-                let r = a.core.delete(&i);
-                a.run(r);
+                let i = i.clone();
+                a.edit(move |c| c.delete(&i));
             });
         }));
         self.open_menu(items);
@@ -294,8 +325,8 @@ impl App {
             .map(|h| {
                 let (i, label, checked) = (id.to_string(), h.clone().unwrap_or_else(|| "Not a skin".into()), h == current);
                 let f = act(move |a| {
-                    let r = a.core.set_hero(&i, h.clone());
-                    a.run(r);
+                    let (i, h) = (i.clone(), h.clone());
+                    a.edit(move |c| c.set_hero(&i, h));
                 });
                 (label, checked, f)
             })
@@ -308,9 +339,19 @@ impl App {
         let items = m.units.iter().enumerate().map(|(n, u)| {
             let (i, on) = (id.to_string(), u.on);
             let f = act(move |a| {
-                let r = a.core.set_unit(&i, n, !on);
-                a.run(r);
-                a.files_menu(&i);
+                let i = i.clone();
+                let at = a.mouse;
+                let j = i.clone();
+                a.change(move |c| c.set_unit(&j, n, !on), move |a, r| match r {
+                    // Stays open, where it was, to pick more.
+                    Ok(()) if a.menu.is_none() && a.tab == Tab::Mods => {
+                        let now = std::mem::replace(&mut a.mouse, at);
+                        a.files_menu(&i);
+                        a.mouse = now;
+                    }
+                    Ok(()) => {}
+                    Err(e) => a.alert(&e),
+                });
             });
             (u.label.clone(), on, f)
         }).collect();
@@ -322,30 +363,26 @@ impl App {
     pub fn profile_menu(&mut self) {
         let mut items: Vec<(String, bool, Act)> = self.core.state.profiles.iter().enumerate().map(|(i, p)| {
             let f = act(move |a| {
-                let r = a.core.switch_profile(i);
-                a.run(r);
+                a.edit(move |c| c.switch_profile(i));
             });
             (p.name.clone(), i == self.core.state.active, f)
         }).collect();
         let mut add = |label: &str, f: Act| items.push((label.to_string(), false, f));
         add("New profile", act(|a| {
             a.ask("Profile name", "", "Create", |a, name| {
-                let r = a.core.new_profile(&name);
-                a.run(r);
+                a.edit(move |c| c.new_profile(&name));
             })
         }));
         add("Rename profile", act(|a| {
             let name = a.core.profile().name.clone();
             a.ask("Profile name", &name, "Rename", |a, name| {
-                let r = a.core.rename_profile(&name);
-                a.run(r);
+                a.edit(move |c| c.rename_profile(&name));
             })
         }));
         add("Delete profile", act(|a| {
             let text = format!("Delete profile \"{}\"? Mods stay.", a.core.profile().name);
             a.confirm(&text, "Delete", |a| {
-                let r = a.core.delete_profile();
-                a.run(r);
+                a.edit(|c| c.delete_profile());
             })
         }));
         add("Copy code", act(|a| {
@@ -364,7 +401,9 @@ impl App {
                 if let Some(path) = sys::save_file(hwnd as _, &name, "Profile\0*.dmmprofile\0", "dmmprofile") {
                     let r = dmm::util::write_atomic(&path, code.as_bytes());
                     super::with(|a| {
-                        a.run(r);
+                        if let Err(e) = r {
+                            return a.alert(&e);
+                        }
                         if !left_out.is_empty() {
                             a.alert(&format!("Not included (added from files): {}", left_out.join(", ")));
                         }
@@ -398,8 +437,8 @@ impl App {
             // (kind, id, file id, on, already installed)
             let list: Vec<(&'static str, u64, u64, bool, Option<String>)> = shared.mods.iter().map(|m| (m.kind(), m.id, m.file_id, m.on != 0, a.core.find_shared(m))).collect();
             let (name, data, api) = (shared.name.clone(), a.core.data.clone(), a.api.clone());
-            a.busy = Some("Downloading profile".into());
-            a.job(
+            a.task(
+                "Downloading profile",
                 move |report| {
                     list.into_iter()
                         .map(|(kind, id, file_id, on, have)| {
@@ -408,7 +447,9 @@ impl App {
                             }
                             let got = (|| {
                                 let page = gb::parse_page(kind, &net::json(&gb::profile_url(&api, kind, id))?)?;
-                                let file = page.files.iter().find(|f| f.id == file_id).or_else(|| (page.files.len() == 1).then(|| &page.files[0])).ok_or("that file is no longer available")?.clone();
+                                // An unknown file (0) means the page's first one.
+                                let only = page.files.len() == 1 || file_id == 0;
+                                let file = page.files.iter().find(|f| f.id == file_id).or_else(|| page.files.first().filter(|_| only)).ok_or("that file is no longer available")?.clone();
                                 let staged = fetch_mod(&data, &file, report)?;
                                 Ok::<_, String>((None, Some((staged, page.item, file))))
                             })();
@@ -416,32 +457,38 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                 },
-                move |a, results| {
-                    let mut mods = Vec::new();
-                    let mut failed = Vec::new();
-                    for (on, id, got) in results {
-                        match got {
-                            Ok((Some(have), _)) => mods.push((have, on)),
-                            Ok((None, Some((staged, item, file)))) => {
-                                let hero = skin_of(&item, &staged).map(str::to_string);
-                                let mut staged = staged;
-                                staged.hero = None;
-                                match a.core.add(staged, Some(item.name.clone()), hero, Some(source(&item.kind, item.id, &file)), false) {
-                                    Ok(new) => mods.push((new, on)),
-                                    Err(e) => failed.push(format!("{}: {e}", item.name)),
+                move |a, results| a.change(
+                    move |c| {
+                        let mut mods = Vec::new();
+                        let mut failed = Vec::new();
+                        for (on, id, got) in results {
+                            match got {
+                                Ok((Some(have), _)) => mods.push((have, on)),
+                                Ok((None, Some((mut staged, item, file)))) => {
+                                    let hero = skin_of(&item, &staged).map(str::to_string);
+                                    staged.hero = None;
+                                    match c.add(staged, Some(item.name.clone()), hero, Some(source(&item.kind, item.id, &file)), false) {
+                                        Ok(new) => mods.push((new, on)),
+                                        Err(e) => failed.push(format!("{}: {e}", item.name)),
+                                    }
                                 }
+                                Ok(_) => {}
+                                Err(e) => failed.push(format!("Mod {id}: {e}")),
                             }
-                            Ok(_) => {}
-                            Err(e) => failed.push(format!("Mod {id}: {e}")),
                         }
-                    }
-                    let r = a.core.add_shared_profile(&name, &mods);
-                    a.run(r);
-                    a.tab = Tab::Mods;
-                    if !failed.is_empty() {
-                        a.alert(&format!("Some mods couldn't be added:\n{}", failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n")));
-                    }
-                },
+                        // Mods may have been deleted while the rest downloaded.
+                        mods.retain(|(id, _)| c.state.mods.contains_key(id));
+                        c.add_shared_profile(&name, &mods).map(|_| failed)
+                    },
+                    |a, r| {
+                        a.open_tab(Tab::Mods);
+                        match r {
+                            Ok(failed) if !failed.is_empty() => a.alert(&format!("Some mods couldn't be added:\n{}", failed.iter().take(8).cloned().collect::<Vec<_>>().join("\n"))),
+                            Ok(_) => {}
+                            Err(e) => a.alert(&e),
+                        }
+                    },
+                ),
             );
         });
     }
@@ -629,63 +676,83 @@ impl App {
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
         }
+        let key = format!("{kind}/{id}");
+        if !self.pending.insert(key.clone()) {
+            return;
+        }
         let api = self.api.clone();
         let configs = self.browse.configs;
-        self.busy = Some("Getting file list".into());
-        self.job(
+        self.task(
+            "Getting file list",
             move |_| gb::parse_page(&kind, &net::json(&gb::profile_url(&api, &kind, id))?),
-            move |a, r| match r {
-                Err(e) => a.alert(&e),
-                Ok(page) if page.files.is_empty() => a.alert("This mod has no downloadable files"),
-                Ok(page) if page.files.len() == 1 => a.install_file(page.item, page.files[0].clone(), configs),
-                Ok(page) => {
-                    let items = page.files.iter().map(|f| {
-                        let (item, file) = (page.item.clone(), f.clone());
-                        (file_label(f), false, act(move |a| a.install_file(item.clone(), file.clone(), configs)))
-                    }).collect();
-                    a.open_menu(items);
+            move |a, r| {
+                a.pending.remove(&key);
+                match r {
+                    Err(e) => a.alert(&e),
+                    Ok(page) if page.files.is_empty() => a.alert("This mod has no downloadable files"),
+                    Ok(page) if page.files.len() == 1 => a.install_file(page.item, page.files[0].clone(), configs),
+                    Ok(page) => {
+                        let items = page.files.iter().map(|f| {
+                            let (item, file) = (page.item.clone(), f.clone());
+                            (file_label(f), false, act(move |a| a.install_file(item.clone(), file.clone(), configs)))
+                        }).collect();
+                        a.open_menu(items);
+                    }
                 }
             },
         );
     }
 
     fn install_file(&mut self, item: gb::Item, file: gb::File, config: bool) {
+        let key = format!("{}/{}", item.kind, item.id);
+        if !self.pending.insert(key.clone()) {
+            return;
+        }
         let data = self.core.data.clone();
-        self.busy = Some(format!("Downloading {}", item.name));
+        let label = format!("Downloading {}", item.name);
         if config {
-            self.job(
+            self.task(
+                &label,
                 move |report| download(&data, &file.url, &file.name, &file.md5, report).map(|p| (p, file.date)),
                 move |a, r| match r {
-                    Ok((path, date)) => {
-                        let added = a.core.add_config(&path, &item.name, date);
-                        if let Some(dir) = path.parent() {
-                            let _ = std::fs::remove_dir_all(dir);
-                        }
-                        if a.run(added).is_some() {
-                            a.status = "Config added".into();
-                        }
+                    Ok((path, date)) => a.change(
+                        move |c| {
+                            let added = c.add_config(&path, &item.name, date);
+                            if let Some(dir) = path.parent() {
+                                let _ = std::fs::remove_dir_all(dir);
+                            }
+                            added
+                        },
+                        move |a, r| {
+                            a.pending.remove(&key);
+                            match r {
+                                Ok(_) => a.status = "Config added".into(),
+                                Err(e) => a.alert(&e),
+                            }
+                        },
+                    ),
+                    Err(e) => {
+                        a.pending.remove(&key);
+                        a.alert(&e);
                     }
-                    Err(e) => a.alert(&e),
                 },
             );
             return;
         }
-        self.job(
+        self.task(
+            &label,
             move |report| fetch_mod(&data, &file, report).map(|s| (s, file)),
             move |a, r| match r {
                 Ok((mut staged, file)) => {
                     let hero = skin_of(&item, &staged).map(str::to_string);
                     staged.hero = None;
-                    let pick = staged.units.iter().any(|u| !u.on);
-                    let added = a.core.add(staged, Some(item.name.clone()), hero, Some(source(&item.kind, item.id, &file)), true);
-                    if let Some(id) = a.run(added) {
-                        a.status = format!("Installed {}", item.name);
-                        if pick {
-                            a.files_menu(&id);
-                        }
-                    }
+                    let source = source(&item.kind, item.id, &file);
+                    a.add_staged(staged, Some(item.name), hero, Some(source), Some(key));
                 }
-                Err(e) => a.alert(&e),
+                Err(e) => {
+                    a.pending.remove(&key);
+                    a.alert(&e);
+                }
             },
         );
     }
@@ -702,8 +769,11 @@ impl App {
             return self.alert("No mods from GameBanana to check");
         }
         let api = self.api.clone();
-        self.busy = Some("Checking for updates".into());
-        self.job(
+        if !self.pending.insert("updates".into()) {
+            return;
+        }
+        self.task(
+            "Checking for updates",
             move |report| {
                 let total = list.len();
                 list.into_iter()
@@ -720,6 +790,7 @@ impl App {
                     .collect::<Vec<_>>()
             },
             |a, results| {
+                a.pending.remove("updates");
                 let (mut found, mut failed) = (0, 0);
                 for (id, r) in results {
                     match r {
@@ -748,10 +819,16 @@ impl App {
             return self.apply_update(id.to_string(), files[0].clone());
         }
         // Unclear which file replaces the old one: ask.
-        let items = files.iter().map(|f| {
+        let mut items: Vec<(String, bool, Act)> = files.iter().map(|f| {
             let (id, file) = (id.to_string(), f.clone());
             (file_label(f), false, act(move |a| a.apply_update(id.clone(), file.clone())))
         }).collect();
+        let (id, seen) = (id.to_string(), files.iter().map(|f| f.date).max().unwrap_or(0));
+        items.push(("Keep current".into(), false, act(move |a| {
+            a.updates.remove(&id);
+            let id = id.clone();
+            a.edit(move |c| c.skip_update(&id, seen));
+        })));
         self.open_menu(items);
     }
 
@@ -760,19 +837,39 @@ impl App {
         if let Err(e) = self.core.check_closed() {
             return self.alert(&e);
         }
+        if !self.pending.insert(id.clone()) {
+            return;
+        }
         let data = self.core.data.clone();
-        self.busy = Some("Updating".into());
-        self.job(
+        self.task(
+            "Updating",
             move |report| fetch_mod(&data, &file, report).map(|s| (s, file)),
-            move |a, r| match r {
-                Ok((staged, file)) => {
-                    let done = a.core.update(&id, staged, source(&g.kind, g.id, &file));
-                    if a.run(done).is_some() {
-                        a.updates.remove(&id);
-                        a.status = "Updated".into();
+            move |a, r| {
+                let (staged, file) = match r {
+                    Ok(v) => v,
+                    Err(e) => {
+                        a.pending.remove(&id);
+                        return a.alert(&e);
                     }
-                }
-                Err(e) => a.alert(&e),
+                };
+                let pick = staged.units.iter().any(|u| !u.on);
+                let i = id.clone();
+                a.change(
+                    move |c| c.update(&i, staged, source(&g.kind, g.id, &file)),
+                    move |a, r| {
+                        a.pending.remove(&id);
+                        match r {
+                            Ok(()) => {
+                                a.updates.remove(&id);
+                                a.status = "Updated".into();
+                                if pick {
+                                    a.files_menu(&id);
+                                }
+                            }
+                            Err(e) => a.alert(&e),
+                        }
+                    },
+                );
             },
         );
     }

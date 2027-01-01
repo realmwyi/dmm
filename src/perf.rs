@@ -1,6 +1,6 @@
 //! Performance configs: whole gameinfo.gi files, one active at a time.
 use crate::archive::{self, Want};
-use crate::core::{hash, unique_id, Core};
+use crate::core::{unique_id, Core};
 use crate::model::Config;
 use crate::util::{self, io};
 use crate::{gameinfo, Result};
@@ -22,7 +22,7 @@ impl Core {
             fs::create_dir_all(&dir).map_err(io("create", &dir))?;
             let mut first = None;
             for (n, f) in files.iter().enumerate() {
-                let text = fs::read_to_string(&f.file).map_err(io("read", &f.file))?;
+                let text = util::read_text(&f.file)?;
                 gameinfo::validate(&text)?;
                 let id = unique_id();
                 util::write_atomic(&self.config_path(&id), text.as_bytes())?;
@@ -43,50 +43,69 @@ impl Core {
         result
     }
 
-    /// The player's gameinfo.gi from before any config.
+    fn original(&self) -> Result<String> {
+        util::read_text(&self.data.join("original.gi")).map_err(|_| "Your original gameinfo.gi copy is missing; verify game files in Steam".into())
+    }
+
+    /// The player's gameinfo.gi without any config of ours.
     fn stock(&self) -> Result<String> {
-        if self.state.config_on.is_some() {
-            if let Ok(t) = fs::read_to_string(self.data.join("original.gi")) {
-                return Ok(t);
-            }
+        if self.config_in_place(&self.read_gameinfo()?) {
+            return self.original();
         }
         Ok(gameinfo::strip_ours(&self.read_gameinfo()?))
     }
 
+    /// Whether the game's file still holds the config we put there, even if
+    /// something else in it was edited since.
+    pub fn config_in_place(&self, current: &str) -> bool {
+        let Some(id) = &self.state.config_on else { return false };
+        let (now, whole) = (config_hash(current), crate::core::hash(current));
+        if self.state.config_hash.split(' ').any(|h| h == now || h == whole) {
+            return true;
+        }
+        let (Ok(config), Ok(original)) = (util::read_text(&self.config_path(id)), self.original()) else { return false };
+        gameinfo::version(current) == gameinfo::version(&original) && matches!(gameinfo::overlay(current, &config), Ok(None))
+    }
+
     pub fn use_config(&mut self, id: &str) -> Result<()> {
         self.check_closed()?;
-        let path = self.config_path(id);
-        let config = fs::read_to_string(&path).map_err(io("read", &path))?;
+        let config = util::read_text(&self.config_path(id))?;
         let current = self.read_gameinfo()?;
-        let replacing = self.state.config_on.is_some() && self.state.config_hash == hash(&current);
-        if !replacing {
+        if !self.config_in_place(&current) {
             self.state.config_on = None;
             util::write_atomic(&self.data.join("original.gi"), gameinfo::strip_ours(&current).as_bytes())?;
         }
-        let stock = fs::read_to_string(self.data.join("original.gi")).map_err(|_| "Your original gameinfo.gi copy is missing")?;
-        // Keep the game's own search paths: a config only changes settings.
-        let mut new = gameinfo::with_search_paths_of(&gameinfo::strip_ours(&config), &stock)?;
-        if let Some(with) = gameinfo::add_mods_line(&new)? {
-            new = with;
-        }
-        self.write_gameinfo(&new)?;
+        // Settings go on top of the game's own file, and the search paths in
+        // use stay, so an old config can't bring back an old game file.
+        let new = gameinfo::apply_config(&self.original()?, &config)?;
+        let new = gameinfo::with_search_paths_of(&new, &current)?;
+        let new = gameinfo::add_mount(&new, self.mount())?.unwrap_or(new);
+        // Noted first, with the config being replaced, so a power cut can't make
+        // a tuned file look like the original.
+        let before = (self.state.config_on.clone(), self.state.config_hash.clone());
+        let hash = config_hash(&new);
+        self.state.config_hash = if before.0.is_some() { format!("{hash} {}", config_hash(&current)) } else { hash.clone() };
         self.state.config_on = Some(id.to_string());
-        self.state.config_hash = hash(&new);
+        if let Err(e) = self.save().and_then(|_| self.write_gameinfo(&new)) {
+            (self.state.config_on, self.state.config_hash) = before;
+            let _ = self.save();
+            return Err(e);
+        }
+        self.state.config_hash = hash;
         self.save()
     }
 
     pub fn restore_config(&mut self) -> Result<()> {
         self.check_closed()?;
-        if self.state.config_on.is_none() {
-            return Ok(());
-        }
-        let mut text = fs::read_to_string(self.data.join("original.gi")).map_err(|_| "Your original gameinfo.gi copy is missing; verify game files in Steam")?;
-        if self.profile().mods.iter().any(|e| e.on) {
-            if let Some(with) = gameinfo::add_mods_line(&text)? {
-                text = with;
+        let current = self.read_gameinfo()?;
+        // If the game has replaced the file meanwhile, it's already original.
+        if self.config_in_place(&current) {
+            let mut text = gameinfo::with_search_paths_of(&self.original()?, &current)?;
+            if !self.state.own_folder && !self.profile().mods.iter().any(|e| e.on) {
+                text = gameinfo::strip_ours(&text);
             }
+            self.write_gameinfo(&text)?;
         }
-        self.write_gameinfo(&text)?;
         self.state.config_on = None;
         self.save()
     }
@@ -101,18 +120,13 @@ impl Core {
         self.save()
     }
 
-    /// Whether the game has moved on since the config was made.
+    /// Whether the game has engine settings this config doesn't know.
     pub fn outdated(&self, c: &Config) -> bool {
-        let Ok(game) = self.game() else { return false };
-        let game_updated = fs::metadata(game.join("game/citadel/steam.inf"))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        if c.made != 0 && c.made < game_updated {
-            return true;
-        }
-        let (Ok(config), Ok(stock)) = (fs::read_to_string(self.config_path(&c.id)), self.stock()) else { return false };
+        let (Ok(config), Ok(stock)) = (util::read_text(&self.config_path(&c.id)), self.stock()) else { return false };
         !gameinfo::missing_keys(&config, &stock).is_empty()
     }
+}
+
+pub fn config_hash(text: &str) -> String {
+    crate::core::hash(&gameinfo::without_search_paths(text))
 }

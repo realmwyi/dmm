@@ -196,11 +196,11 @@ impl App {
         self.canvas.fill(sr, PANEL);
         self.canvas.fill(R::new(0, sr.y, w, 1), LINE);
         let text = R::new(self.p(10), sr.y, w - self.p(20), status_h);
-        match &self.busy {
+        match self.working() {
             Some(s) => self.canvas.text(text, s, Font::Small, ACCENT, Align::Left),
             None => self.canvas.text(text, &self.status, Font::Small, DIM, Align::Left),
         }
-        if self.running {
+        if self.survey.running {
             self.canvas.text(text, "Deadlock is running: changes paused", Font::Small, WARN, Align::Right);
         }
 
@@ -229,11 +229,11 @@ impl App {
         let search = R::new(pad, by, (body.w - upd - add - self.p(30)).min(self.p(320)), bh);
         let mut view = R::new(body.x, body.y + bar, body.w, body.h - bar);
 
-        if self.foreign > 0 {
+        if self.survey.foreign > 0 {
             let n = R::new(pad, view.y, body.w - pad * 2, self.p(28));
             let rad = self.p(4);
             self.canvas.round(n, rad, 0x3a3020);
-            let label = format!("Other mod files in the game folder: {}", self.foreign);
+            let label = format!("Other mod files in the game folder: {}", self.survey.foreign);
             self.canvas.text(R::new(n.x + pad, n.y, n.w, n.h), &label, Font::Normal, WARN, Align::Left);
             let bw = self.text_width("Add to library");
             self.button(R::new(n.x + n.w - bw - self.p(3), n.y + self.p(3), bw, self.p(22)), "Add to library", false, act(|a| a.take_over()));
@@ -270,8 +270,8 @@ impl App {
             let cy = r.y + row / 2;
             let (i, on) = (id.clone(), *on);
             self.switch(r.x + pad + self.p(2), cy, on, view, act(move |a| {
-                let res = a.core.set_on(&i, !on);
-                a.run(res);
+                let i = i.clone();
+                a.edit(move |c| c.set_on(&i, !on));
             }));
 
             let mut end = r.x + r.w - pad;
@@ -279,7 +279,7 @@ impl App {
             let i = id.clone();
             self.dots(dots, view, act(move |a| a.row_menu(&i)));
             end = dots.x - self.p(8);
-            if self.updates.contains_key(id) {
+            if self.updates.contains_key(id) && !self.pending.contains(id) {
                 let bw = self.text_width("Update");
                 let b = R::new(end - bw, r.y + self.p(3), bw, row - self.p(6));
                 let rad = self.p(4);
@@ -294,7 +294,13 @@ impl App {
                 self.canvas.text(R::new(end - hw, r.y, hw, row), h, Font::Small, DIM, Align::Right);
                 end -= hw + self.p(10);
             }
-            if let Some(others) = self.conflicts.get(id) {
+            if self.survey.missing.contains(id) {
+                let cw = self.text_width("Files missing");
+                let c = R::new(end - cw, r.y, cw, row);
+                self.canvas.text(c, "Files missing", Font::Small, BAD, Align::Center);
+                self.hit_in(c, view, act(|a| a.alert("This mod's files are gone from the app folder. Delete it and add it again.")));
+                end = c.x - self.p(6);
+            } else if let Some(others) = self.survey.conflicts.get(id) {
                 let cw = self.text_width("Conflict");
                 let c = R::new(end - cw, r.y, cw, row);
                 self.canvas.text(c, "Conflict", Font::Small, WARN, Align::Center);
@@ -350,12 +356,14 @@ impl App {
                 self.canvas.text(R::new(r.x + self.p(8), r.y, r.w - self.p(16), r.h), &name, Font::Normal, if on { 0x0c1a15 } else { TEXT }, Align::Center);
                 let active = active.clone();
                 self.hit_in(r, view, act(move |a| {
-                    let res = if id.is_empty() {
-                        active.iter().try_for_each(|i| a.core.set_on(i, false))
-                    } else {
-                        a.core.set_on(&id, true)
-                    };
-                    a.run(res);
+                    let (id, active) = (id.clone(), active.clone());
+                    a.edit(move |c| {
+                        if id.is_empty() {
+                            active.iter().try_for_each(|i| c.set_on(i, false))
+                        } else {
+                            c.set_on(&id, true)
+                        }
+                    });
                 }));
                 x += cw + gap;
             }
@@ -429,6 +437,10 @@ impl App {
             let b = R::new(r.x + r.w - pad - bw, r.y + (row - bh) / 2, bw, bh);
             if !configs && self.installed(&item.kind, item.id) {
                 self.canvas.text(b, "Installed", Font::Small, ACCENT, Align::Center);
+            } else if self.pending.contains(&format!("{}/{}", item.kind, item.id)) {
+                self.canvas.text(b, "Installing", Font::Small, DIM, Align::Center);
+                // A double-click shouldn't also open the mod's page.
+                self.hit_in(b, view, act(|_| {}));
             } else {
                 let (kind, id) = (item.kind.clone(), item.id);
                 let hover = self.hover(b);
@@ -484,6 +496,8 @@ impl App {
         let iw = self.p(100);
         if !configs && self.installed(&item.kind, item.id) {
             self.canvas.text(R::new(x, by, iw, bh), "Installed", Font::Normal, ACCENT, Align::Center);
+        } else if self.pending.contains(&format!("{}/{}", item.kind, item.id)) {
+            self.canvas.text(R::new(x, by, iw, bh), "Installing", Font::Normal, DIM, Align::Center);
         } else {
             let (kind, id) = (item.kind.clone(), item.id);
             self.button(R::new(x, by, iw, bh), if configs { "Add config" } else { "Install" }, true, act(move |a| a.install(kind.clone(), id)));
@@ -559,8 +573,7 @@ impl App {
         if self.core.state.config_on.is_some() {
             let w = self.text_width("Restore original");
             self.button(R::new(x, by, w, bh), "Restore original", false, act(|a| {
-                let r = a.core.restore_config();
-                a.run(r);
+                a.edit(|c| c.restore_config());
             }));
         }
         let view = R::new(body.x, body.y + bar, body.w, body.h - bar);
@@ -576,10 +589,20 @@ impl App {
                 self.canvas.fill(r, PANEL);
             }
             let on = self.core.state.config_on.as_deref() == Some(&c.id);
+            let outdated = self.survey.outdated.contains(&c.id);
             let id = c.id.clone();
             self.hit_in(r, view, act(move |a| {
-                let res = if on { a.core.restore_config() } else { a.core.use_config(&id) };
-                a.run(res);
+                let id = id.clone();
+                if on {
+                    a.edit(|c| c.restore_config());
+                } else if outdated {
+                    a.confirm("This config is older than your game version and may not work well. Use it?", "Use", move |a| {
+                        let id = id.clone();
+                        a.edit(move |c| c.use_config(&id));
+                    });
+                } else {
+                    a.edit(move |c| c.use_config(&id));
+                }
             }));
             self.radio(r.x + pad + self.p(4), r.y + row / 2, on);
             let dw = self.text_width("Delete");
@@ -590,12 +613,12 @@ impl App {
             self.hit_in(d, view, act(move |a| {
                 let id = id.clone();
                 a.confirm(&format!("Delete config \"{name}\"?"), "Delete", move |a| {
-                    let res = a.core.delete_config(&id);
-                    a.run(res);
+                    let id = id.clone();
+                    a.edit(move |c| c.delete_config(&id));
                 });
             }));
             let mut end = d.x - self.p(8);
-            if self.core.outdated(c) {
+            if outdated {
                 let ow = self.text_width("Outdated");
                 self.canvas.text(R::new(end - ow, r.y, ow, row), "Outdated", Font::Small, WARN, Align::Center);
                 end -= ow + self.p(8);
@@ -652,7 +675,7 @@ impl App {
     fn paint_dialog(&mut self) {
         let input = self.input;
         let Some(d) = &self.dialog else { return self.place_edit(input, None) };
-        let (text, has_input) = (d.text.clone(), d.input);
+        let (text, has_input) = (d.text.clone(), d.input.is_some());
         let labels: Vec<String> = d.buttons.iter().map(|b| b.0.clone()).collect();
         self.canvas.dim();
         // Nothing behind a dialog can be clicked.

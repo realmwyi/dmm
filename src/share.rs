@@ -53,7 +53,11 @@ impl Core {
 
     /// Library ids for the shared mods already installed.
     pub fn find_shared(&self, m: &SharedMod) -> Option<String> {
-        self.state.mods.iter().find(|(_, x)| x.gb.as_ref().is_some_and(|g| g.id == m.id && g.kind == m.kind() && g.file_id == m.file_id)).map(|x| x.0.clone())
+        let same = |exact: bool| {
+            self.state.mods.iter().find(|(_, x)| x.gb.as_ref().is_some_and(|g| g.id == m.id && g.kind == m.kind() && (g.file_id == m.file_id || (!exact && (g.file_id == 0 || m.file_id == 0))))).map(|x| x.0.clone())
+        };
+        // File 0: imported from another manager that didn't say which file.
+        same(true).or_else(|| same(false))
     }
 
     /// Creates and switches to a profile with exactly the listed mods on.
@@ -65,8 +69,11 @@ impl Core {
                 list.push(Entry { id: id.clone(), on: false });
             }
         }
-        self.state.profiles.push(Profile { name: name.chars().take(60).collect(), mods: list });
-        self.switch_profile(self.state.profiles.len() - 1)
+        self.state.profiles.push(Profile { name: name.chars().take(60).collect(), mods: list, from: String::new() });
+        self.switch_profile(self.state.profiles.len() - 1).inspect_err(|_| {
+            self.state.profiles.pop();
+            let _ = self.save();
+        })
     }
 }
 

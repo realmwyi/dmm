@@ -14,7 +14,7 @@ enum Tok<'a> {
 
 fn tokens(text: &str) -> Vec<(Tok<'_>, usize, usize)> {
     let b = text.as_bytes();
-    let mut i = 0;
+    let mut i = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut out = Vec::new();
     while i < b.len() {
         let start = i;
@@ -130,8 +130,16 @@ pub fn game_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
+pub const ADDONS: &str = "citadel/addons";
+/// Our own folder, used when another manager's files fill citadel/addons.
+pub const OWN: &str = "citadel/addons/dmm-own";
+
+pub fn has_mount(text: &str, mount: &str) -> bool {
+    game_paths(text).iter().any(|p| p.trim_end_matches('/') == mount)
+}
+
 pub fn has_mods_line(text: &str) -> bool {
-    game_paths(text).iter().any(|p| p.trim_end_matches('/') == "citadel/addons")
+    has_mount(text, ADDONS)
 }
 
 fn line_start(text: &str, at: usize) -> usize {
@@ -140,9 +148,13 @@ fn line_start(text: &str, at: usize) -> usize {
 
 /// Adds the citadel/addons search path. `None` when it is already there.
 pub fn add_mods_line(text: &str) -> Result<Option<String>> {
+    add_mount(text, ADDONS)
+}
+
+pub fn add_mount(text: &str, mount: &str) -> Result<Option<String>> {
     let all = entries(text)?;
     search_paths(&all)?;
-    if has_mods_line(text) {
+    if has_mount(text, mount) {
         return Ok(None);
     }
     let first = mounts(&all)
@@ -152,7 +164,7 @@ pub fn add_mods_line(text: &str) -> Result<Option<String>> {
     let at = line_start(text, first.start);
     let indent: String = text[at..first.start].chars().take_while(|c| c.is_whitespace()).collect();
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines = format!("{indent}Game citadel/addons {TAG}{nl}");
+    let mut lines = format!("{indent}Game {mount} {TAG}{nl}");
     // Without explicit Mod and Write lines the engine would take the first
     // Game path for them and start writing into the mods folder.
     for (role, key) in [("/mod", "Mod"), ("/write", "Write")] {
@@ -171,14 +183,21 @@ pub fn strip_ours(text: &str) -> String {
     text.split_inclusive('\n').filter(|l| !l.trim_end().ends_with(TAG)).collect()
 }
 
-/// Removes lines that mount another manager's profile folders.
-pub fn strip_profile_mounts(text: &str) -> Result<String> {
+/// Removes every mount below citadel/addons except `keep`.
+pub fn strip_mounts(text: &str, keep: &str) -> Result<String> {
     let all = entries(text)?;
     let mut cut: Vec<(usize, usize)> = mounts(&all)
-        .filter(|e| e.value.as_deref().is_some_and(is_foreign_mount))
+        .filter(|e| e.path.ends_with("/game") && e.value.as_deref().is_some_and(|v| is_addons_mount(v) && !same_mount(v, keep)))
         .map(|e| {
             let end = text[e.end..].find('\n').map_or(text.len(), |i| e.end + i + 1);
-            (line_start(text, e.start), end)
+            let start = line_start(text, e.start);
+            // Only take whole lines when nothing else is on them.
+            let comment = text[e.end..end].trim();
+            if text[start..e.start].trim().is_empty() && (comment.is_empty() || comment.starts_with("//")) {
+                (start, end)
+            } else {
+                (e.start, e.end)
+            }
         })
         .collect();
     cut.sort();
@@ -190,11 +209,126 @@ pub fn strip_profile_mounts(text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// A mount under citadel/addons other than the folder itself.
-pub fn is_foreign_mount(value: &str) -> bool {
-    let v = value.to_ascii_lowercase().replace('\\', "/");
-    let v = v.trim_end_matches('/');
-    v.starts_with("citadel/addons") && v != "citadel/addons"
+fn same_mount(value: &str, mount: &str) -> bool {
+    value.replace('\\', "/").trim_end_matches('/').eq_ignore_ascii_case(mount)
+}
+
+/// citadel/addons, a folder in it, or a sibling such as citadel/addons2.
+pub fn is_addons_mount(value: &str) -> bool {
+    value.to_ascii_lowercase().replace('\\', "/").starts_with(ADDONS)
+}
+
+/// The text without its search paths, which managers and this app change.
+/// What remains tells whether a config is still in place.
+pub fn without_search_paths(text: &str) -> String {
+    match entries(text) {
+        Ok(all) => match search_paths(&all) {
+            Ok(sp) => format!("{}{}", &text[..sp.start], &text[sp.end..]),
+            Err(_) => text.to_string(),
+        },
+        Err(_) => text.to_string(),
+    }
+}
+
+/// Engine sections a performance config may tune. The rest describes the game
+/// itself and must always come from the installed version.
+const TUNABLE: &[&str] = &["rendersystem", "scenesystem", "worldrenderer", "particles", "engine2"];
+/// Settings a config must not touch: cheats, game speed, and one known to
+/// crash the game.
+const DENIED: &[&str] = &["sv_cheats", "host_timescale", "timescale"];
+
+fn tunable(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    parts.next().is_some_and(|s| TUNABLE.contains(&s)) && !path.contains("/renderingpipeline")
+}
+
+fn convar(path: &str) -> Option<&str> {
+    path.strip_prefix("gameinfo/convars/").filter(|n| !n.contains('/'))
+}
+
+/// The game build this file shipped with.
+pub fn version(text: &str) -> Option<String> {
+    entries(text).ok()?.into_iter().find(|e| e.path == "gameinfo/pgiversion")?.value
+}
+
+/// `stock` with the settings of `config` laid over it. Everything a config
+/// doesn't tune stays as the installed game version wants it.
+pub fn apply_config(stock: &str, config: &str) -> Result<String> {
+    overlay(stock, config)?.ok_or_else(|| "This config changes nothing in your game version".into())
+}
+
+/// `None` when `stock` already has every setting of `config`.
+pub fn overlay(stock: &str, config: &str) -> Result<Option<String>> {
+    use std::collections::BTreeMap;
+    let (s, c) = (entries(stock)?, entries(config)?);
+    search_paths(&s)?;
+    let mut vars: BTreeMap<&str, &Entry> = BTreeMap::new();
+    let mut tuned: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in &c {
+        if let Some(name) = convar(&e.path) {
+            if !DENIED.contains(&name) {
+                vars.insert(name, e);
+            }
+        } else if let Some(v) = e.value.as_deref().filter(|_| tunable(&e.path)) {
+            tuned.entry(&e.path).or_default().push(v);
+        }
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in &s {
+        if let Some(name) = convar(&e.path) {
+            if let Some(new) = vars.get(name) {
+                seen.insert(name.to_string());
+                let text = &config[new.start..new.end];
+                let same = if e.value.is_some() { e.value == new.value } else { stock[e.start..e.end].split_whitespace().eq(text.split_whitespace()) };
+                if !same {
+                    edits.push((e.start, e.end, text.to_string()));
+                }
+            }
+        } else if let (Some(old), Some([new])) = (&e.value, tuned.get(e.path.as_str()).map(Vec::as_slice)) {
+            // Repeated keys are lists; leave those alone.
+            if old != new && s.iter().filter(|x| x.path == e.path).count() == 1 {
+                let at = e.start + stock[e.start..e.end].rfind(old.as_str()).unwrap_or(0);
+                if at > e.start {
+                    edits.push((at, at + old.len(), new.to_string()));
+                }
+            }
+        }
+    }
+    let extra: Vec<&str> = vars.iter().filter(|(n, _)| !seen.contains(**n)).map(|(_, e)| &config[e.start..e.end]).collect();
+    if !extra.is_empty() {
+        let nl = if stock.contains("\r\n") { "\r\n" } else { "\n" };
+        let lines: String = extra.iter().map(|e| format!("\t\t{e}{nl}")).collect();
+        match s.iter().find(|e| e.path == "gameinfo/convars" && e.value.is_none()) {
+            Some(block) => edits.push((block.end - 1, block.end - 1, format!("{nl}{lines}\t"))),
+            None => {
+                let root = s.iter().find(|e| e.path == "gameinfo").ok_or("gameinfo.gi is damaged")?;
+                edits.push((root.end - 1, root.end - 1, format!("{nl}\tConVars{nl}\t{{{nl}{lines}\t}}{nl}")));
+            }
+        }
+    }
+    // Settings the game leaves out, where it has the section for them.
+    for (path, values) in &tuned {
+        let Some((section, _)) = path.rsplit_once('/') else { continue };
+        let mut blocks = s.iter().filter(|e| e.path == section && e.value.is_none());
+        if let (Some(block), None, [_]) = (blocks.next(), blocks.next(), values.as_slice()) {
+            if !s.iter().any(|e| e.path == *path) {
+                if let Some(e) = c.iter().find(|e| e.path == *path) {
+                    edits.push((block.end - 1, block.end - 1, format!("\t{}\n\t", &config[e.start..e.end])));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = stock.to_string();
+    for (a, b, new) in edits.into_iter().rev() {
+        out.replace_range(a..b, &new);
+    }
+    validate(&out)?;
+    Ok(Some(out))
 }
 
 /// `config` with its search paths replaced by `stock`'s, so a downloaded config
@@ -217,7 +351,7 @@ pub fn missing_keys(config: &str, stock: &str) -> Vec<String> {
     let mut out: Vec<String> = s
         .iter()
         .map(|e| e.path.as_str())
-        .filter(|p| !p.contains("/convars") && !p.contains("/searchpaths") && !have.contains(p))
+        .filter(|p| tunable(p) && !have.contains(p))
         .map(str::to_string)
         .collect();
     out.sort();

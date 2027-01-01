@@ -36,6 +36,11 @@ impl Sandbox {
         fs::write(&p, vpk::build(paths)).unwrap();
         p
     }
+    fn vpk_with(&self, name: &str, paths: &[&str], seed: u32) -> PathBuf {
+        let p = self.root.join("src").join(name);
+        fs::write(&p, vpk::build_with(paths, seed)).unwrap();
+        p
+    }
     fn zip(&self, name: &str, files: &[(&str, Vec<u8>)]) -> PathBuf {
         let p = self.root.join("src").join(name);
         let mut z = zip::ZipWriter::new(fs::File::create(&p).unwrap());
@@ -100,7 +105,7 @@ fn install_toggle_reorder_delete() {
     let s = Sandbox::new("toggle");
     let mut c = s.core();
     let a = s.add(&mut c, &s.vpk("Alpha_Mod.vpk", &["a/a.txt"]), true);
-    let b = s.add(&mut c, &s.vpk("Beta.vpk", &["b/b.txt", "a/a.txt"]), true);
+    let b = s.add(&mut c, &s.vpk_with("Beta.vpk", &["b/b.txt", "a/a.txt"], 1), true);
     assert_eq!(c.state.mods[&a].name, "Alpha Mod");
     assert_eq!(paks(&s.addons()), ["pak01_dir.vpk", "pak02_dir.vpk"]);
     let line = fs::read_to_string(steam::gameinfo_path(&s.game())).unwrap();
@@ -140,25 +145,179 @@ fn nothing_changes_while_the_game_runs() {
 }
 
 #[test]
-fn other_files_are_never_overwritten_and_can_be_taken_over() {
+fn files_put_there_by_hand_move_into_the_library() {
     let s = Sandbox::new("foreign");
-    fs::create_dir_all(s.addons().join("profile_1_ab")).unwrap();
+    fs::create_dir_all(s.addons()).unwrap();
     let theirs = vpk::build(&["their/file.txt"]);
     fs::write(s.addons().join("pak01_dir.vpk"), &theirs).unwrap();
-    fs::write(s.addons().join("profile_1_ab/pak01_dir.vpk"), vpk::build(&["prof/file.txt"])).unwrap();
-    let text = STOCK.replace("\t\t\tGame\t\t\t\tcitadel\r\n", "\t\t\tGame citadel/addons/profile_1_ab\r\n\t\t\tGame\t\t\t\tcitadel\r\n");
-    fs::write(steam::gameinfo_path(&s.game()), &text).unwrap();
+    fs::write(s.addons().join("pak03_dir.vpk"), b"broken").unwrap();
     let mut c = s.core();
-    s.add(&mut c, &s.vpk("mine.vpk", &["my/file.txt"]), true);
-    assert_eq!(fs::read(s.addons().join("pak01_dir.vpk")).unwrap(), theirs);
+    let mine = s.add(&mut c, &s.vpk("mine.vpk", &["my/file.txt"]), true);
+    assert_eq!(fs::read(s.addons().join("pak01_dir.vpk")).unwrap(), theirs, "never overwritten");
     assert!(s.addons().join("pak02_dir.vpk").exists());
     assert_eq!(c.foreign().len(), 2);
-    assert_eq!(c.take_over().unwrap(), 2);
-    assert!(c.foreign().is_empty());
-    assert_eq!(c.state.mods.len(), 3);
+    let got = c.take_over().unwrap();
+    assert_eq!((got.mods, got.skipped.len()), (1, 1), "a broken file doesn't stop the rest");
+    assert!(s.addons().join("pak03_dir.vpk").exists());
     assert!(c.profile().mods.iter().all(|e| e.on));
-    assert!(!fs::read_to_string(steam::gameinfo_path(&s.game())).unwrap().contains("profile_1_ab"));
+    assert!(!c.state.own_folder);
     assert!(fs::read_dir(c.data.join("moved")).unwrap().count() > 0, "originals kept");
+    // The same file again is the same mod, turned on.
+    c.set_on(&mine, false).unwrap();
+    fs::copy(s.root.join("src/mine.vpk"), s.addons().join("pak50_dir.vpk")).unwrap();
+    assert_eq!(c.take_over().unwrap().mods, 0);
+    assert!(c.is_on(&mine));
+}
+
+#[test]
+fn another_managers_files_are_never_touched() {
+    let s = Sandbox::new("managed");
+    let theirs = s.addons().join("profile_1_ab");
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(theirs.join("pak01_dir.vpk"), vpk::build(&["prof/file.txt"])).unwrap();
+    fs::write(theirs.join(".dmm.json"), "{}").unwrap();
+    let text = STOCK.replace("\t\t\tGame\t\t\t\tcitadel\r\n", "\t\t\t// Deadlock Mod Manager - Start (SearchPaths v2)\r\n\t\t\tGame citadel/addons/profile_1_ab // dmm-search-path\r\n\t\t\t// Deadlock Mod Manager (SearchPaths v2) - End\r\n\t\t\tGame\t\t\t\tcitadel\r\n");
+    fs::write(steam::gameinfo_path(&s.game()), &text).unwrap();
+    let mut before = Vec::new();
+    snapshot(&s.addons(), &mut before);
+    let mut c = s.core();
+    assert_eq!(c.foreign().len(), 1);
+    assert_eq!(c.take_over().unwrap().mods, 1);
+    let paths = || gameinfo::game_paths(&fs::read_to_string(steam::gameinfo_path(&s.game())).unwrap());
+    assert_eq!(paths(), [gameinfo::OWN, "citadel", "core"]);
+    assert!(c.foreign().is_empty());
+    let own = s.game().join("game").join(gameinfo::OWN);
+    assert_eq!(paks(&own), ["pak01_dir.vpk"]);
+    fs::remove_dir_all(&own).unwrap();
+    let mut after = Vec::new();
+    snapshot(&s.addons(), &mut after);
+    assert!(before == after);
+    // The other manager is used again beside this one: stay out of its way.
+    fs::write(steam::gameinfo_path(&s.game()), &text).unwrap();
+    c.watch_game().unwrap();
+    assert_eq!(fs::read_to_string(steam::gameinfo_path(&s.game())).unwrap(), text);
+    assert_eq!(c.foreign().len(), 1);
+    // Play here puts our mods back.
+    c.check_game().unwrap();
+    assert_eq!(paths()[0], gameinfo::OWN);
+    assert_eq!(paks(&own), ["pak01_dir.vpk"]);
+}
+
+#[test]
+fn missing_library_files_dont_block_anything() {
+    let s = Sandbox::new("missing");
+    let mut c = s.core();
+    let a = s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    let b = s.add(&mut c, &s.vpk("b.vpk", &["b/b.txt"]), false);
+    let store = c.data.join("store");
+    // The game still has the only copy: bring it back.
+    fs::remove_dir_all(store.join(&a)).unwrap();
+    c.apply().unwrap();
+    assert!(!c.missing(&a) && paks(&s.addons()) == ["pak01_dir.vpk"]);
+    for id in [&a, &b] {
+        fs::remove_dir_all(store.join(id)).unwrap();
+    }
+    fs::remove_file(s.addons().join("pak01_dir.vpk")).unwrap();
+    c.apply().unwrap();
+    assert!(c.survey().missing.contains(&a));
+    assert!(c.set_on(&b, true).unwrap_err().contains("missing"));
+    let d = s.add(&mut c, &s.vpk("d.vpk", &["d/d.txt"]), true);
+    c.delete(&a).unwrap();
+    c.delete(&b).unwrap();
+    assert_eq!(c.state.mods.keys().collect::<Vec<_>>(), [&d]);
+}
+
+#[test]
+fn failed_changes_leave_everything_as_it_was() {
+    let s = Sandbox::new("failed");
+    let mut c = s.core();
+    let a = s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    let b = s.add(&mut c, &s.vpk("b.vpk", &["b/b.txt"]), true);
+    // gameinfo.gi can't be edited, so nothing can be turned on or changed.
+    let path = steam::gameinfo_path(&s.game());
+    fs::write(&path, "broken {").unwrap();
+    let before = serde_json::to_string(&c.state).unwrap();
+    let new = stage(&c.data, &s.vpk("v2.vpk", &["v2/x.txt"])).unwrap();
+    assert!(c.update(&a, new, Default::default()).is_err());
+    assert!(c.delete(&a).is_err());
+    assert!(c.set_on(&b, false).is_err());
+    let st = stage(&c.data, &s.vpk("c.vpk", &["c/c.txt"])).unwrap();
+    assert!(c.add(st, None, None, None, true).is_err());
+    assert_eq!(serde_json::to_string(&c.state).unwrap(), before);
+    assert_eq!(fs::read_dir(c.data.join("store")).unwrap().count(), 2);
+    assert_eq!(paks(&c.data.join("store").join(&a)), ["1"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "broken {");
+    fs::write(&path, STOCK).unwrap();
+    c.delete(&a).unwrap();
+}
+
+#[test]
+fn changing_or_moving_the_game_folder() {
+    let s = Sandbox::new("move");
+    let mut c = s.core();
+    let a = s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    let second = s.root.join("Other/Deadlock");
+    fs::create_dir_all(second.join("game/citadel")).unwrap();
+    fs::write(steam::gameinfo_path(&second), STOCK).unwrap();
+    c.set_game(&second).unwrap();
+    c.check_game().unwrap();
+    assert!(paks(&s.addons()).is_empty(), "nothing left behind");
+    assert_eq!(paks(&second.join("game/citadel/addons")), ["pak01_dir.vpk"]);
+    // Steam moves the game to another drive, mods and all.
+    let third = s.root.join("Third/Deadlock");
+    fs::create_dir_all(third.parent().unwrap()).unwrap();
+    fs::rename(&second, &third).unwrap();
+    c.set_game(&third).unwrap();
+    c.check_game().unwrap();
+    assert!(c.foreign().is_empty(), "still ours");
+    c.set_on(&a, false).unwrap();
+    assert!(paks(&third.join("game/citadel/addons")).is_empty());
+}
+
+#[test]
+fn split_vpks_need_their_parts() {
+    let s = Sandbox::new("split");
+    let mut v = vpk::build(&["a/b.txt"]);
+    let i = v.windows(2).position(|w| w == [0xff, 0x7f]).unwrap();
+    v[i..i + 2].copy_from_slice(&[0, 0]);
+    v[i + 6] = 5;
+    let p = s.root.join("src/pak01_dir.vpk");
+    fs::write(&p, &v).unwrap();
+    let data = s.root.join("data");
+    assert!(stage(&data, &p).err().unwrap().contains("part 000 is missing"));
+    fs::write(s.root.join("src/pak01_000.vpk"), b"hello").unwrap();
+    assert_eq!(stage(&data, &p).unwrap().units[0].parts.len(), 1, "found beside it");
+    assert!(stage(&data, &s.root.join("src")).err().unwrap().contains("is a folder"));
+}
+
+#[test]
+fn identical_files_are_no_conflict() {
+    let s = Sandbox::new("same");
+    let mut c = s.core();
+    for (n, seed) in [("a", 1), ("b", 1), ("c", 2)] {
+        let p = s.root.join(format!("src/{n}.vpk"));
+        fs::write(&p, vpk::build_with(&["x/y.txt"], seed)).unwrap();
+        s.add(&mut c, &p, true);
+    }
+    let mut names: Vec<_> = c.conflicts().into_values().collect();
+    names.sort();
+    assert_eq!(names, [vec!["a".to_string(), "b".into()], vec!["c".into()], vec!["c".into()]]);
+}
+
+#[test]
+fn odd_gameinfo_files() {
+    let s = Sandbox::new("odd");
+    let path = steam::gameinfo_path(&s.game());
+    let mut bytes = b"\xef\xbb\xbf// caf\xe9\r\n".to_vec();
+    bytes.extend_from_slice(STOCK.as_bytes());
+    fs::write(&path, bytes).unwrap();
+    let mut m = fs::metadata(&path).unwrap().permissions();
+    m.set_readonly(true);
+    fs::set_permissions(&path, m).unwrap();
+    let mut c = s.core();
+    s.add(&mut c, &s.vpk("a.vpk", &["a/a.txt"]), true);
+    assert!(gameinfo::has_mods_line(&util::read_text(&path).unwrap()));
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
 }
 
 #[test]
@@ -170,8 +329,8 @@ fn crash_during_apply_is_repaired() {
     // As if the power went mid-change.
     c.state.dirty = true;
     c.save().unwrap();
-    fs::write(s.addons().join("pak01_dir.vpk"), b"half").unwrap();
-    fs::write(s.addons().join("dmm-move-0.tmp"), b"junk").unwrap();
+    fs::rename(s.addons().join("pak01_dir.vpk"), s.addons().join("dmm-move-0.tmp")).unwrap();
+    fs::write(s.addons().join("pak01_dir.vpk.dmm-part"), b"half").unwrap();
     let mut c = s.core();
     c.check_game().unwrap();
     assert_eq!(paks(&s.addons()), ["pak01_dir.vpk", "pak02_dir.vpk"]);
@@ -192,7 +351,7 @@ fn multi_part_variants_skins_and_rollback() {
     let z = s.zip("Pack.zip", &[
         ("Red/pak01_dir.vpk", vpk::build(&skin)),
         ("Red/pak01_000.vpk", b"chunk".to_vec()),
-        ("Blue/pak01_dir.vpk", vpk::build(&skin)),
+        ("Blue/pak01_dir.vpk", vpk::build_with(&skin, 1)),
     ]);
     let a = s.add(&mut c, &z, true);
     assert_eq!(c.state.mods[&a].hero.as_deref(), Some("Infernus"));
@@ -258,13 +417,13 @@ fn gameinfo_line() {
 fn performance_configs() {
     let s = Sandbox::new("perf");
     let mut c = s.core();
-    let evil = STOCK.replace("fps_max 400", "fps_max 120").replace("Game\t\t\t\tcore", "Game\t\t\t\tsomewhere/else");
+    let evil = STOCK.replace("fps_max 400", "fps_max 120\r\n\t\tr_new 1\r\n\t\tsv_cheats 1").replace("Game\t\t\t\tcore", "Game\t\t\t\tsomewhere/else");
     let z = s.zip("cfg.zip", &[("Potato/gameinfo.gi", evil.into_bytes()), ("x.exe", b"MZ".to_vec())]);
     let id = c.add_config(&z, "Low", 0).unwrap();
     let path = steam::gameinfo_path(&s.game());
     let read = || fs::read_to_string(&path).unwrap();
     c.use_config(&id).unwrap();
-    assert!(read().contains("fps_max 120"));
+    assert!(read().contains("fps_max 120") && read().contains("r_new 1") && !read().contains("sv_cheats"));
     assert!(!read().contains("somewhere/else"), "search paths stay the game's own");
     assert!(gameinfo::has_mods_line(&read()));
     assert!(!c.outdated(&c.state.configs[0].clone()));
@@ -277,7 +436,7 @@ fn performance_configs() {
     c.add_config(&renamed, "lowspec", 0).unwrap();
     c.use_config(&id).unwrap();
     // A game update replaces the file.
-    let updated = STOCK.replace("fps_max 400", "fps_max 500").replace("game \"citadel\"", "game \"citadel\"\r\n\tNewThing 1");
+    let updated = STOCK.replace("fps_max 400", "fps_max 500\r\n\t\tpatch 9").replace("game \"citadel\"", "game \"citadel\"\r\n\tSceneSystem\r\n\t{\r\n\t\tNewThing 1\r\n\t}");
     fs::write(&path, &updated).unwrap();
     s.add(&mut c, &s.vpk("m.vpk", &["a/a.txt"]), false);
     assert!(c.check_game().unwrap().unwrap().contains("update"));
@@ -285,6 +444,22 @@ fn performance_configs() {
     assert_eq!(read(), updated);
     assert!(c.outdated(&c.state.configs[0].clone()), "missing a new setting");
     assert!(fs::read_dir(c.data.join("backups")).unwrap().count() >= 2);
+
+    // An old config on a newer game keeps what the update brought.
+    c.use_config(&id).unwrap();
+    assert!(read().contains("fps_max 120") && read().contains("patch 9") && read().contains("NewThing 1"));
+    // Someone edits the file by hand or adds a folder: the config is still on,
+    // and the tuned file is never mistaken for the original.
+    fs::write(&path, read().replace("patch 9", "patch 8").replace("\t\t\tGame\t\t\t\tcore", "\t\t\tGame other\r\n\t\t\tGame\t\t\t\tcore")).unwrap();
+    assert!(c.check_game().unwrap().is_none());
+    assert!(c.state.config_on.is_some());
+    c.restore_config().unwrap();
+    assert!(read().contains("fps_max 500") && read().contains("Game other"));
+    // The game updates while a config is on, then the player restores.
+    c.use_config(&id).unwrap();
+    fs::write(&path, updated.replace("patch 9", "patch 10")).unwrap();
+    c.restore_config().unwrap();
+    assert!(read().contains("patch 10"));
 }
 
 #[test]
@@ -337,7 +512,7 @@ fn imports_from_deadlock_mod_manager_without_touching_it() {
       "111":{"enabled":true,"order":0,"shard":1,"currentVpks":["pak04_dir.vpk"],"originalVpkNames":["cool_skin_dir.vpk"]},
       "222":{"enabled":false,"disabledVpks":["222_off.vpk"],"originalVpkNames":["off.vpk"]}}}"#).unwrap();
     fs::write(addons.join("profile_2_x/snd-9_voice.vpk"), vpk::build(&["d/d.txt"])).unwrap();
-    let m = |id: &str, name: &str| serde_json::json!({"remoteId": id, "name": name, "category": "Skins", "detectedHero": "Haze", "downloadedAt": "2026-01-02T03:04:05Z"});
+    let m = |id: &str, name: &str| serde_json::json!({"remoteId": id, "name": name, "category": "Skins", "detectedHero": "Haze", "downloadedAt": "2026-01-02T03:04:05Z", "downloads": [{"name": "a.zip", "url": "https://gamebanana.com/dl/98765"}]});
     let local = serde_json::json!({"state": {
         "localMods": [m("111", "Cool Skin"), m("222", "Off Mod"), m("333", "Downloaded Only")],
         "activeProfileId": "default",
@@ -378,11 +553,48 @@ fn imports_from_deadlock_mod_manager_without_touching_it() {
     assert_eq!(p.name, "DMM Default");
     let on: Vec<&str> = p.mods.iter().filter(|e| e.on).map(|e| c.state.mods[&e.id].name.as_str()).collect();
     assert_eq!(on, ["Cool Skin"]);
+    assert_eq!(c.state.profiles[0].mods.len(), 5);
+    let skin_source = skin.gb.clone().unwrap();
+    assert_eq!((skin_source.id, skin_source.file_id), (111, 98765));
+    // A second import adds nothing and keeps changes made here.
+    let id = c.state.mods.iter().find(|(_, m)| m.name == "Cool Skin").unwrap().0.clone();
+    c.rename(&id, "Mine").unwrap();
+    let r = c.import_dmm(&folders).unwrap();
+    assert_eq!((r.mods, r.profiles, c.state.mods.len(), c.state.profiles.len()), (0, 0, 5, 2));
+    assert_eq!(c.state.mods[&id].name, "Mine");
+    c.switch_profile(0).unwrap();
+    assert_eq!(c.mount(), gameinfo::OWN);
+    c.delete(&id).unwrap();
+    let own = s.game().join("game").join(gameinfo::OWN);
+    assert!(paks(&own).is_empty());
+    fs::remove_dir_all(&own).unwrap();
     let mut after = Vec::new();
     snapshot(&dmm, &mut after);
     snapshot(&moved, &mut after);
     snapshot(&addons, &mut after);
-    assert!(before == after, "import only reads");
+    assert!(before == after, "its files are only read");
+}
+
+#[test]
+fn import_brings_over_everything_that_was_loading() {
+    let s = Sandbox::new("bring");
+    let dir = s.addons().join("profile_1_x");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("pak01_dir.vpk"), vpk::build(&["a/a.txt"])).unwrap();
+    fs::write(dir.join("pak07_dir.vpk"), vpk::build(&["by/hand.txt"])).unwrap();
+    fs::write(dir.join(".dmm.json"), r#"{"mods":{"1":{"enabled":true,"order":0,"currentVpks":["pak01_dir.vpk"]}}}"#).unwrap();
+    let text = STOCK.replacen("\t\t\tGame\t", "\t\t\tGame citadel/addons/profile_1_x\r\n\t\t\tGame\t", 1);
+    fs::write(steam::gameinfo_path(&s.game()), text).unwrap();
+    let dmm = s.root.join(import::FOLDER);
+    fs::create_dir_all(&dmm).unwrap();
+    let local = serde_json::json!({"state": {"localMods": [{"remoteId": "1", "name": "One"}], "activeProfileId": "p", "profiles": {"p": {"name": "P", "folderName": "profile_1_x"}}}});
+    fs::write(dmm.join("state.json"), serde_json::json!({"local-config": local.to_string()}).to_string()).unwrap();
+    let mut c = s.core();
+    let r = c.bring_over(&[dmm]).unwrap();
+    assert_eq!((r.mods, r.profiles), (2, 1), "{:?}", r.skipped);
+    assert!(c.profile().mods.iter().all(|e| e.on));
+    assert_eq!(paks(&c.mods_dir().unwrap()), ["pak01_dir.vpk", "pak02_dir.vpk"]);
+    assert!(c.foreign().is_empty() && dir.join("pak07_dir.vpk").exists());
 }
 
 #[test]

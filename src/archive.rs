@@ -99,6 +99,15 @@ pub fn extract(src: &Path, dest: &Path, want: Want) -> Result<Vec<Extracted>> {
         // A bare .vpk or gameinfo.gi.
         let mut f = File::open(src).map_err(util::io("open", src))?;
         sink.write(&name, &mut f)?;
+        // A split VPK is useless without the numbered parts beside it.
+        let base = name.len().checked_sub(8).and_then(|n| Some((name.get(..n)?, name.get(n..)?)));
+        if let Some((base, _)) = base.filter(|b| want == Want::Vpk && b.1.eq_ignore_ascii_case("_dir.vpk")) {
+            for n in 0..1000 {
+                let part = format!("{base}_{n:03}.vpk");
+                let Ok(mut f) = File::open(src.with_file_name(&part)) else { break };
+                sink.write(&part, &mut f)?;
+            }
+        }
     } else {
         let wanted = match want {
             Want::Vpk => ".vpk",

@@ -12,8 +12,13 @@ pub struct State {
     pub active: usize,
     /// Files this app owns in the game's addons folder.
     pub deployed: Vec<Deployed>,
+    /// The folder `deployed` is about; differs after Steam moved the game.
+    pub deployed_in: Option<PathBuf>,
     /// Set while the addons folder is being changed, so a crash is repaired.
     pub dirty: bool,
+    /// Use our own folder and keep citadel/addons, full of another manager's
+    /// files, from loading.
+    pub own_folder: bool,
     pub configs: Vec<Config>,
     pub config_on: Option<String>,
     /// Hash of the gameinfo.gi written for the active config.
@@ -32,6 +37,8 @@ pub struct Mod {
     pub dir: String,
     pub units: Vec<Unit>,
     pub previous: Option<Box<Version>>,
+    /// Its id in Deadlock Mod Manager, so importing again adds no duplicates.
+    pub from: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -71,6 +78,8 @@ pub struct Profile {
     pub name: String,
     /// In load order; earlier wins.
     pub mods: Vec<Entry>,
+    /// Its id in Deadlock Mod Manager.
+    pub from: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 const MAX_PAKS: u32 = 99;
 const BACKUPS: usize = 30;
@@ -50,10 +51,36 @@ fn split_vpk_name(name: &str) -> (String, Option<String>, bool) {
 
 /// Unpacks a file into a private staging folder. Safe to run off the UI thread.
 pub fn stage(data: &Path, source: &Path) -> Result<Staged> {
-    let dir = data.join("staging").join(unique_id());
     let name = source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Mod".into());
-    let mut staged = Staged { dir: dir.clone(), name, hero: None, units: Vec::new() };
-    let files = archive::extract(source, &dir, Want::Vpk)?;
+    if source.is_dir() {
+        return Err(format!("{name} is a folder; add the files inside it"));
+    }
+    let mut staged = Staged { dir: data.join("staging").join(unique_id()), name, hero: None, units: Vec::new() };
+    let files = archive::extract(source, &staged.dir, Want::Vpk)?;
+    group(&mut staged, files)?;
+    Ok(staged)
+}
+
+/// Copies loose VPK files, each under the given name, into a staging folder.
+pub fn stage_files(data: &Path, name: &str, files: &[(PathBuf, String)]) -> Result<Staged> {
+    let mut staged = Staged { dir: data.join("staging").join(unique_id()), name: name.into(), hero: None, units: Vec::new() };
+    fs::create_dir_all(&staged.dir).map_err(io("create", &staged.dir))?;
+    let mut out = Vec::new();
+    for (n, (from, inner)) in files.iter().enumerate() {
+        let inner = util::safe_name(inner);
+        let mut file = staged.dir.join(&inner);
+        if file.exists() {
+            file = staged.dir.join(format!("{n}-{inner}"));
+        }
+        util::place(from, &file)?;
+        out.push(archive::Extracted { inner, file });
+    }
+    group(&mut staged, out)?;
+    Ok(staged)
+}
+
+/// Sorts unpacked files into units: a main VPK with its numbered parts.
+fn group(staged: &mut Staged, files: Vec<archive::Extracted>) -> Result<()> {
 
     // (folder, base) -> parts
     let key = |inner: &str| {
@@ -75,7 +102,8 @@ pub fn stage(data: &Path, source: &Path) -> Result<Staged> {
     let mut claimed: HashSet<String> = HashSet::new();
     let mut all_paths = Vec::new();
     for main in mains {
-        let paths = vpk::list(&main.file)?;
+        let listing = vpk::read(&main.file)?;
+        let paths: Vec<String> = listing.files.into_iter().map(|f| f.0).collect();
         let (k, _, is_dir) = key(&main.inner);
         let mut parts: Vec<(String, String)> = if is_dir {
             files.iter().filter_map(|f| {
@@ -86,6 +114,10 @@ pub fn stage(data: &Path, source: &Path) -> Result<Staged> {
             Vec::new()
         };
         parts.sort();
+        if let Some(n) = (0..listing.parts).map(|n| format!("{n:03}")).find(|n| !parts.iter().any(|p| &p.0 == n)) {
+            let (_, name) = main.inner.rsplit_once('/').unwrap_or(("", &main.inner));
+            return Err(format!("{name} is incomplete: part {n} is missing. Add the original .zip, or keep all its files together"));
+        }
         // Variants replace the same files, so only the first starts enabled.
         let on = !paths.iter().any(|p| claimed.contains(p));
         if on {
@@ -98,7 +130,7 @@ pub fn stage(data: &Path, source: &Path) -> Result<Staged> {
         return Err("The archive has VPK parts but no main VPK".into());
     }
     staged.hero = heroes::from_paths(&all_paths);
-    Ok(staged)
+    Ok(())
 }
 
 /// A nicer mod name than the download's file name.
@@ -108,11 +140,22 @@ fn tidy_name(raw: &str) -> String {
     if n.is_empty() { "Mod".into() } else { n }
 }
 
+#[derive(Clone)]
 pub struct Core {
     pub data: PathBuf,
     pub state: State,
     probe: Probe,
-    listing: HashMap<String, Vec<String>>,
+    listing: HashMap<PathBuf, Arc<Vec<(String, u32)>>>,
+}
+
+/// What the library screen shows besides the saved state.
+#[derive(Default)]
+pub struct Survey {
+    pub running: bool,
+    pub conflicts: BTreeMap<String, Vec<String>>,
+    pub foreign: usize,
+    pub missing: HashSet<String>,
+    pub outdated: HashSet<String>,
 }
 
 impl Core {
@@ -121,29 +164,54 @@ impl Core {
         let path = data.join("state.json");
         let parse = |p: &Path| fs::read(p).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
         let mut warning = None;
-        let state = match parse(&path) {
-            Some(s) => s,
-            None if path.exists() => {
-                let _ = fs::copy(&path, data.join("state.damaged.json"));
-                warning = Some("Settings were damaged; restored the last good copy".to_string());
-                parse(&data.join("state.bak")).unwrap_or_default()
+        // Backup tools and virus scanners can hold the file for a moment.
+        // That isn't damage, so never fall back to an older copy for it.
+        let mut read = fs::read(&path);
+        for _ in 0..20 {
+            match &read {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    read = fs::read(&path);
+                }
+                _ => break,
             }
-            None => parse(&data.join("state.bak")).unwrap_or_default(),
+        }
+        let state = match read {
+            Ok(bytes) => match serde_json::from_slice::<State>(&bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = fs::copy(&path, data.join("state.damaged.json"));
+                    let old = parse(&data.join("state.bak"));
+                    warning = Some(if old.is_some() { "Settings were damaged; restored the last good copy" } else { "Settings were damaged; your mod files are still in the app folder" }.to_string());
+                    old.unwrap_or_default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(&data.join("state.bak")).unwrap_or_default(),
+            Err(e) => return Err(io("open", &path)(e)),
         };
         let mut core = Core { data: data.to_path_buf(), state, probe, listing: HashMap::new() };
         if core.state.profiles.is_empty() {
-            core.state.profiles.push(Profile { name: "Default".into(), mods: Vec::new() });
+            core.state.profiles.push(Profile { name: "Default".into(), ..Default::default() });
         }
         core.state.active = core.state.active.min(core.state.profiles.len() - 1);
-        let _ = fs::remove_dir_all(data.join("staging"));
         Ok((core, warning))
+    }
+
+    /// Half-finished downloads and unpacks from an earlier run. Listed before
+    /// any new ones start, and deleted in the background.
+    pub fn leftovers(&self) -> Vec<PathBuf> {
+        ["staging", "downloads"].iter().flat_map(|d| fs::read_dir(self.data.join(d))).flatten().flatten().map(|e| e.path()).collect()
     }
 
     pub fn save(&self) -> Result<()> {
         let path = self.data.join("state.json");
         let json = serde_json::to_vec_pretty(&self.state).map_err(|e| e.to_string())?;
-        if fs::read(&path).is_ok_and(|b| serde_json::from_slice::<State>(&b).is_ok()) {
-            util::write_atomic(&self.data.join("state.bak"), &fs::read(&path).unwrap_or_default())?;
+        let old = fs::read(&path).unwrap_or_default();
+        if old == json {
+            return Ok(());
+        }
+        if serde_json::from_slice::<State>(&old).is_ok() {
+            util::write_atomic(&self.data.join("state.bak"), &old)?;
         }
         util::write_atomic(&path, &json)
     }
@@ -160,6 +228,23 @@ impl Core {
         Ok(())
     }
 
+    /// Runs a change that either finishes or leaves everything as it was.
+    pub fn attempt<T>(&mut self, f: impl FnOnce(&mut Core) -> Result<T>) -> Result<T> {
+        self.check_closed()?;
+        let before = self.state.clone();
+        f(self).map_err(|e| {
+            let now = std::mem::replace(&mut self.state, before);
+            // These describe the disk, not the player's choices.
+            self.state.deployed = now.deployed;
+            self.state.deployed_in = now.deployed_in;
+            self.state.dirty = now.dirty;
+            if self.apply().is_err() {
+                let _ = self.save();
+            }
+            e
+        })
+    }
+
     pub fn game(&self) -> Result<&Path> {
         self.state.game.as_deref().filter(|g| steam::is_game_dir(g)).ok_or_else(|| "Choose your Deadlock folder first".into())
     }
@@ -168,16 +253,62 @@ impl Core {
         Ok(self.game()?.join("game").join("citadel").join("addons"))
     }
 
+    /// The folder name the game loads our files through.
+    pub fn mount(&self) -> &'static str {
+        if self.state.own_folder { gameinfo::OWN } else { gameinfo::ADDONS }
+    }
+
+    pub fn mods_dir(&self) -> Result<PathBuf> {
+        Ok(self.game()?.join("game").join(self.mount()))
+    }
+
     pub fn set_game(&mut self, dir: &Path) -> Result<()> {
         let game = steam::resolve_game_dir(dir).ok_or("That folder doesn't contain Deadlock")?;
         if self.state.game.as_ref() != Some(&game) {
-            // Ownership records belong to the old folder.
-            self.state.deployed.clear();
-            self.state.config_on = None;
+            // Another copy of the game: leave the old one as it was. If the old
+            // one is gone, Steam moved it, and what we know still holds.
+            if self.game().is_ok() {
+                self.check_closed()?;
+                if self.state.config_on.is_some() {
+                    self.restore_config()?;
+                }
+                let old = self.mods_dir()?;
+                self.withdraw(&old)?;
+                self.state.own_folder = false;
+            }
             self.state.game = Some(game);
-            let _ = fs::remove_file(self.data.join("original.gi"));
         }
         self.save()
+    }
+
+    /// Takes our files out of `dir`.
+    fn withdraw(&mut self, dir: &Path) -> Result<()> {
+        self.rescue(dir);
+        for d in &self.state.deployed {
+            if owned(&self.state.deployed, dir, &d.name) {
+                let p = dir.join(&d.name);
+                fs::remove_file(&p).map_err(io("remove", &p))?;
+            }
+        }
+        self.state.deployed.clear();
+        self.state.deployed_in = None;
+        self.state.dirty = false;
+        let _ = fs::remove_dir(dir);
+        Ok(())
+    }
+
+    /// Copies a mod's file back from the game when the library's copy is gone.
+    fn rescue(&self, dir: &Path) {
+        for d in &self.state.deployed {
+            let store = self.data.join("store").join(&d.src);
+            let known = d.src.split('/').next().is_some_and(|id| self.state.mods.contains_key(id));
+            if known && !store.exists() && owned(&self.state.deployed, dir, &d.name) {
+                if let Some(parent) = store.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = util::place(&dir.join(&d.name), &store);
+            }
+        }
     }
 
     pub fn profile(&self) -> &Profile {
@@ -198,10 +329,18 @@ impl Core {
 
     /// Moves a staged mod into the store and lists it in every profile.
     pub fn add(&mut self, staged: Staged, name: Option<String>, hero: Option<String>, gb: Option<Source>, on: bool) -> Result<String> {
-        self.check_closed()?;
         let id = unique_id();
         let folder = self.data.join("store").join(&id);
-        fs::create_dir_all(&folder).map_err(io("create", &folder))?;
+        let result = self.attempt(|c| c.add_as(&id, &folder, staged, name, hero, gb, on));
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&folder);
+        }
+        result.map(|_| id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_as(&mut self, id: &str, folder: &Path, staged: Staged, name: Option<String>, hero: Option<String>, gb: Option<Source>, on: bool) -> Result<()> {
+        fs::create_dir_all(folder).map_err(io("create", folder))?;
         fs::rename(&staged.dir, folder.join("1")).map_err(io("store", &staged.dir))?;
         let m = Mod {
             name: name.unwrap_or_else(|| tidy_name(&staged.name)),
@@ -210,101 +349,116 @@ impl Core {
             dir: "1".into(),
             units: staged.units.clone(),
             previous: None,
+            from: String::new(),
         };
-        self.state.mods.insert(id.clone(), m);
+        self.state.mods.insert(id.to_string(), m);
         for p in &mut self.state.profiles {
-            p.mods.push(Entry { id: id.clone(), on: false });
+            p.mods.push(Entry { id: id.to_string(), on: false });
         }
         self.save()?;
         if on {
-            self.set_on(&id, true)?;
+            self.set_on(id, true)?;
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Swaps in a newer version and keeps the old one for rollback.
     pub fn update(&mut self, id: &str, staged: Staged, gb: Source) -> Result<()> {
-        self.check_closed()?;
         let folder = self.data.join("store").join(id);
         let m = self.state.mods.get(id).ok_or("That mod no longer exists")?;
         let next = m.dir.parse::<u32>().unwrap_or(1).max(m.previous.as_ref().and_then(|p| p.dir.parse().ok()).unwrap_or(0)) + 1;
-        fs::rename(&staged.dir, folder.join(next.to_string())).map_err(io("store", &staged.dir))?;
-        let mut units = staged.units.clone();
-        // Keep the same variants enabled when the file names still match.
-        if units.len() > 1 {
-            let chosen: Vec<&str> = m.units.iter().filter(|u| u.on).map(|u| u.label.as_str()).collect();
-            if units.iter().any(|u| chosen.contains(&u.label.as_str())) {
-                units.iter_mut().for_each(|u| u.on = chosen.contains(&u.label.as_str()));
+        let new = folder.join(next.to_string());
+        let result = self.attempt(|c| {
+            fs::create_dir_all(&folder).map_err(io("create", &folder))?;
+            fs::rename(&staged.dir, &new).map_err(io("store", &staged.dir))?;
+            let m = c.state.mods.get_mut(id).ok_or("That mod no longer exists")?;
+            let mut units = staged.units.clone();
+            // Keep the same variants enabled when the file names still match.
+            if units.len() > 1 {
+                let chosen: Vec<&str> = m.units.iter().filter(|u| u.on).map(|u| u.label.as_str()).collect();
+                if units.iter().any(|u| chosen.contains(&u.label.as_str())) {
+                    units.iter_mut().for_each(|u| u.on = chosen.contains(&u.label.as_str()));
+                }
+            }
+            let old = Version { dir: m.dir.clone(), units: std::mem::replace(&mut m.units, units), gb: m.gb.replace(gb) };
+            let gone = m.previous.replace(Box::new(old));
+            m.dir = next.to_string();
+            c.apply()?;
+            Ok(gone)
+        });
+        match result {
+            Ok(gone) => {
+                if let Some(g) = gone {
+                    let _ = fs::remove_dir_all(folder.join(g.dir));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(new);
+                Err(e)
             }
         }
-        let m = self.state.mods.get_mut(id).unwrap();
-        let old = Version { dir: m.dir.clone(), units: std::mem::replace(&mut m.units, units), gb: m.gb.replace(gb) };
-        let gone = m.previous.replace(Box::new(old));
-        m.dir = next.to_string();
-        self.listing.clear();
-        self.save()?;
-        if let Some(g) = gone {
-            let _ = fs::remove_dir_all(folder.join(g.dir));
+    }
+
+    /// Notes that the player looked at files up to `date` and kept theirs.
+    pub fn skip_update(&mut self, id: &str, date: u64) -> Result<()> {
+        if let Some(g) = self.state.mods.get_mut(id).and_then(|m| m.gb.as_mut()) {
+            g.file_date = g.file_date.max(date);
         }
-        self.apply()
+        self.save()
     }
 
     pub fn rollback(&mut self, id: &str) -> Result<()> {
-        self.check_closed()?;
-        let m = self.state.mods.get_mut(id).ok_or("That mod no longer exists")?;
-        let prev = m.previous.take().ok_or("No older version is saved")?;
-        let current = Version { dir: std::mem::replace(&mut m.dir, prev.dir), units: std::mem::replace(&mut m.units, prev.units), gb: std::mem::replace(&mut m.gb, prev.gb) };
-        m.previous = Some(Box::new(current));
-        self.listing.clear();
-        self.save()?;
-        self.apply()
+        self.attempt(|c| {
+            let m = c.state.mods.get_mut(id).ok_or("That mod no longer exists")?;
+            let prev = m.previous.take().ok_or("No older version is saved")?;
+            let current = Version { dir: std::mem::replace(&mut m.dir, prev.dir), units: std::mem::replace(&mut m.units, prev.units), gb: std::mem::replace(&mut m.gb, prev.gb) };
+            m.previous = Some(Box::new(current));
+            c.apply()
+        })
     }
 
     pub fn set_on(&mut self, id: &str, on: bool) -> Result<()> {
-        self.check_closed()?;
+        if on && self.missing(id) {
+            return Err("This mod's files are missing; delete it and add it again".into());
+        }
         let hero = self.state.mods.get(id).and_then(|m| m.hero.clone());
         let same: HashSet<String> = match &hero {
             // One skin per hero.
             Some(h) if on => self.state.mods.iter().filter(|(k, m)| k.as_str() != id && m.hero.as_ref() == Some(h)).map(|(k, _)| k.clone()).collect(),
             _ => HashSet::new(),
         };
-        let before = self.profile().clone();
-        for e in &mut self.profile_mut().mods {
-            if e.id == id {
-                e.on = on;
-            } else if same.contains(&e.id) {
-                e.on = false;
+        self.attempt(|c| {
+            for e in &mut c.profile_mut().mods {
+                if e.id == id {
+                    e.on = on;
+                } else if same.contains(&e.id) {
+                    e.on = false;
+                }
             }
-        }
-        self.apply_or_restore(before)
-    }
-
-    fn apply_or_restore(&mut self, before: Profile) -> Result<()> {
-        if let Err(e) = self.apply() {
-            *self.profile_mut() = before;
-            let _ = self.apply();
-            return Err(e);
-        }
-        Ok(())
+            c.apply()
+        })
     }
 
     pub fn set_unit(&mut self, id: &str, unit: usize, on: bool) -> Result<()> {
-        self.check_closed()?;
-        if let Some(u) = self.state.mods.get_mut(id).and_then(|m| m.units.get_mut(unit)) {
-            u.on = on;
-        }
-        self.apply()
+        self.attempt(|c| {
+            if let Some(u) = c.state.mods.get_mut(id).and_then(|m| m.units.get_mut(unit)) {
+                u.on = on;
+            }
+            c.apply()
+        })
     }
 
     pub fn set_hero(&mut self, id: &str, hero: Option<String>) -> Result<()> {
-        self.check_closed()?;
-        if let Some(m) = self.state.mods.get_mut(id) {
-            m.hero = hero;
-        }
-        if self.is_on(id) {
-            return self.set_on(id, true);
-        }
-        self.save()
+        self.attempt(|c| {
+            if let Some(m) = c.state.mods.get_mut(id) {
+                m.hero = hero;
+            }
+            if c.is_on(id) && !c.missing(id) {
+                return c.set_on(id, true);
+            }
+            c.save()
+        })
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
@@ -317,49 +471,44 @@ impl Core {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
-        self.check_closed()?;
-        for p in &mut self.state.profiles {
-            p.mods.retain(|e| e.id != id);
-        }
-        self.state.mods.remove(id);
-        self.apply()?;
+        self.attempt(|c| {
+            for p in &mut c.state.profiles {
+                p.mods.retain(|e| e.id != id);
+            }
+            c.state.mods.remove(id);
+            c.apply()
+        })?;
         let _ = fs::remove_dir_all(self.data.join("store").join(id));
         Ok(())
     }
 
     /// Moves a mod to position `to` in the load order.
     pub fn reorder(&mut self, id: &str, to: usize) -> Result<()> {
-        self.check_closed()?;
-        let before = self.profile().clone();
-        let mods = &mut self.profile_mut().mods;
-        let Some(from) = mods.iter().position(|e| e.id == id) else { return Ok(()) };
-        let e = mods.remove(from);
-        mods.insert(to.min(mods.len()), e);
-        self.apply_or_restore(before)
+        self.attempt(|c| {
+            let mods = &mut c.profile_mut().mods;
+            let Some(from) = mods.iter().position(|e| e.id == id) else { return Ok(()) };
+            let e = mods.remove(from);
+            mods.insert(to.min(mods.len()), e);
+            c.apply()
+        })
     }
 
     pub fn new_profile(&mut self, name: &str) -> Result<()> {
         self.check_closed()?;
         let mods = self.profile().mods.clone();
         let name = if name.trim().is_empty() { "Profile" } else { name.trim() };
-        self.state.profiles.push(Profile { name: name.to_string(), mods });
+        self.state.profiles.push(Profile { name: name.to_string(), mods, from: String::new() });
         self.state.active = self.state.profiles.len() - 1;
         self.save()
     }
 
     pub fn switch_profile(&mut self, i: usize) -> Result<()> {
-        self.check_closed()?;
-        if i >= self.state.profiles.len() {
-            return Ok(());
-        }
-        let old = self.state.active;
-        self.state.active = i;
-        if let Err(e) = self.apply() {
-            self.state.active = old;
-            let _ = self.apply();
-            return Err(e);
-        }
-        Ok(())
+        self.attempt(|c| {
+            if i < c.state.profiles.len() {
+                c.state.active = i;
+            }
+            c.apply()
+        })
     }
 
     pub fn rename_profile(&mut self, name: &str) -> Result<()> {
@@ -375,36 +524,44 @@ impl Core {
         if self.state.profiles.len() < 2 {
             return Err("You need at least one profile".into());
         }
-        self.state.profiles.remove(self.state.active);
-        self.state.active = 0;
-        self.apply()
+        self.attempt(|c| {
+            c.state.profiles.remove(c.state.active);
+            c.state.active = 0;
+            c.apply()
+        })
     }
 
-    fn entries_of(&mut self, path: &Path) -> &[String] {
-        self.listing.entry(path.to_string_lossy().into_owned()).or_insert_with(|| vpk::list(path).unwrap_or_default())
+    /// Files a mod needs that the library no longer has.
+    pub fn missing(&self, id: &str) -> bool {
+        self.state.mods.get(id).is_some_and(|m| m.units.iter().filter(|u| u.on).any(|u| {
+            std::iter::once(&u.file).chain(u.parts.iter().map(|p| &p.1)).any(|f| !self.unit_path(id, m, f).is_file())
+        }))
     }
 
-    /// For each enabled mod, the names of other enabled mods replacing the same files.
+    fn entries_of(&mut self, path: &Path) -> Arc<Vec<(String, u32)>> {
+        self.listing.entry(path.to_path_buf()).or_insert_with(|| Arc::new(vpk::read(path).unwrap_or_default().files)).clone()
+    }
+
+    /// For each enabled mod, the names of other enabled mods replacing the same
+    /// files with something different.
     pub fn conflicts(&mut self) -> BTreeMap<String, Vec<String>> {
         let on: Vec<(String, Vec<PathBuf>)> = self.profile().mods.iter().filter(|e| e.on).filter_map(|e| {
             let m = self.state.mods.get(&e.id)?;
             Some((e.id.clone(), m.units.iter().filter(|u| u.on).map(|u| self.unit_path(&e.id, m, &u.file)).collect()))
         }).collect();
-        let mut owners: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, (_, files)) in on.iter().enumerate() {
-            for f in files {
-                for p in self.entries_of(f).to_vec() {
-                    let v = owners.entry(p).or_default();
-                    if !v.contains(&i) {
-                        v.push(i);
-                    }
-                }
+        let lists: Vec<(usize, Arc<Vec<(String, u32)>>)> = on.iter().enumerate().flat_map(|(i, (_, files))| files.iter().map(move |f| (i, f))).map(|(i, f)| (i, self.entries_of(f))).collect();
+        let mut owners: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
+        for (i, list) in &lists {
+            for (p, crc) in list.iter() {
+                owners.entry(p).or_default().push((*i, *crc));
             }
         }
         let mut pairs: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
         for v in owners.values().filter(|v| v.len() > 1) {
-            for &a in v {
-                pairs.entry(a).or_default().extend(v.iter().filter(|&&b| b != a));
+            for a in v {
+                for b in v.iter().filter(|b| b.0 != a.0 && b.1 != a.1) {
+                    pairs.entry(a.0).or_default().insert(b.0);
+                }
             }
         }
         pairs.into_iter().map(|(a, others)| {
@@ -414,34 +571,50 @@ impl Core {
         }).collect()
     }
 
-    // ---- the game's addons folder ----
-
-    /// Is `name` in addons a file we put there and nobody has replaced?
-    fn owns(&self, addons: &Path, name: &str) -> bool {
-        self.state.deployed.iter().any(|d| d.name.eq_ignore_ascii_case(name) && (self.state.dirty || fs::metadata(addons.join(name)).is_ok_and(|m| m.len() == d.size)))
+    /// Everything slow the library screen needs, gathered off the UI thread.
+    pub fn survey(&mut self) -> Survey {
+        Survey {
+            running: self.game_running(),
+            conflicts: self.conflicts(),
+            foreign: self.foreign().len(),
+            missing: self.state.mods.keys().filter(|id| self.missing(id)).cloned().collect(),
+            outdated: self.state.configs.iter().filter(|c| self.outdated(c)).map(|c| c.id.clone()).collect(),
+        }
     }
 
-    /// Mod files in addons that someone else put there.
+    // ---- the game's addons folder ----
+
+    /// Other managers' folders the game loads right now.
+    fn foreign_mounts(&self) -> Vec<String> {
+        let Ok(text) = self.read_gameinfo() else { return Vec::new() };
+        gameinfo::game_paths(&text).into_iter().filter(|p| gameinfo::is_addons_mount(p) && util::check_entry_path(p).is_ok()).map(|p| p.trim_end_matches('/').to_string()).filter(|p| p != gameinfo::OWN && (p != gameinfo::ADDONS || self.state.own_folder)).collect()
+    }
+
+    /// Whether another manager looks after files in the game folder. Those
+    /// must stay exactly where they are.
+    pub fn managed(&self) -> bool {
+        !self.foreign_mounts().is_empty() || self.addons().is_ok_and(|a| a.join(".dmm.json").exists())
+    }
+
+    /// Mod files the game loads that someone else put there.
     pub fn foreign(&self) -> Vec<PathBuf> {
-        let Ok(addons) = self.addons() else { return Vec::new() };
-        let mut out: Vec<PathBuf> = list_paks(&addons).into_iter().filter(|p| !self.owns(&addons, &name_of(p))).collect();
-        // Folders another manager mounted below addons.
-        if let Ok(text) = fs::read_to_string(steam::gameinfo_path(self.game().unwrap_or(Path::new("")))) {
-            for mount in gameinfo::game_paths(&text).iter().filter(|p| gameinfo::is_foreign_mount(p)) {
-                if util::check_entry_path(mount).is_ok() {
-                    out.extend(list_paks(&self.game().map(|g| g.join("game").join(mount)).unwrap_or_default()));
-                }
+        let Ok(dir) = self.mods_dir() else { return Vec::new() };
+        let mut out: Vec<PathBuf> = list_paks(&dir).into_iter().filter(|p| !owned(&self.state.deployed, &dir, &name_of(p))).collect();
+        if let Ok(game) = self.game() {
+            for mount in self.foreign_mounts() {
+                out.extend(list_paks(&game.join("game").join(mount)));
             }
         }
         out
     }
 
     fn desired(&self) -> Result<Vec<Deployed>> {
-        let addons = self.addons()?;
-        let taken: HashSet<u32> = list_paks(&addons).iter().filter(|p| !self.owns(&addons, &name_of(p))).filter_map(|p| pak_number(&name_of(p))).collect();
+        let dir = self.mods_dir()?;
+        let taken: HashSet<u32> = list_paks(&dir).iter().filter(|p| !owned(&self.state.deployed, &dir, &name_of(p))).filter_map(|p| pak_number(&name_of(p))).collect();
         let mut next = 1;
         let mut out = Vec::new();
-        for e in self.profile().mods.iter().filter(|e| e.on) {
+        // One broken mod must not stop the others, or its own removal.
+        for e in self.profile().mods.iter().filter(|e| e.on && !self.missing(&e.id)) {
             let Some(m) = self.state.mods.get(&e.id) else { continue };
             for u in m.units.iter().filter(|u| u.on) {
                 while taken.contains(&next) {
@@ -452,7 +625,7 @@ impl Core {
                 }
                 let mut put = |file: &str, name: String| -> Result<()> {
                     let src = self.unit_path(&e.id, m, file);
-                    let size = fs::metadata(&src).map_err(|_| format!("Files for \"{}\" are missing; delete it and add it again", m.name))?.len();
+                    let size = fs::metadata(&src).map_err(io("read", &src))?.len();
                     out.push(Deployed { name, src: format!("{}/{}/{file}", e.id, m.dir), size });
                     Ok(())
                 };
@@ -472,14 +645,19 @@ impl Core {
             return self.save();
         }
         self.check_closed()?;
-        let addons = self.addons()?;
+        let addons = self.mods_dir()?;
+        if let Some(old) = self.state.deployed_in.clone().filter(|o| o != &addons && o.is_dir()) {
+            self.withdraw(&old)?;
+        }
+        self.state.deployed_in = Some(addons.clone());
+        self.rescue(&addons);
         let want = self.desired()?;
-        if !want.is_empty() {
+        if !want.is_empty() || self.state.own_folder {
             fs::create_dir_all(&addons).map_err(io("create", &addons))?;
             self.ensure_mods_line()?;
         }
         let was_dirty = self.state.dirty;
-        let have: Vec<Deployed> = self.state.deployed.iter().filter(|d| self.owns(&addons, &d.name) && addons.join(&d.name).exists()).cloned().collect();
+        let have: Vec<Deployed> = self.state.deployed.iter().filter(|d| fs::metadata(addons.join(&d.name)).is_ok_and(|m| m.len() == d.size)).cloned().collect();
         if !was_dirty && have.len() == want.len() && want.iter().all(|w| have.contains(w)) {
             self.state.deployed = have;
             return self.save();
@@ -497,10 +675,15 @@ impl Core {
                 let _ = fs::remove_file(stray.path());
             }
         }
+        // After a crash the record can name one file twice.
+        let mut done: HashSet<&str> = HashSet::new();
         // Set aside files that are in the wrong place; reuse them where possible.
         let mut spare: Vec<(String, PathBuf)> = Vec::new();
         let mut kept: HashSet<&str> = HashSet::new();
         for (i, h) in have.iter().enumerate() {
+            if !done.insert(&h.name) {
+                continue;
+            }
             if !was_dirty && want.contains(h) {
                 kept.insert(&h.name);
             } else if addons.join(&h.name).exists() {
@@ -541,15 +724,15 @@ impl Core {
             return Ok(());
         }
         util::write_atomic(&dir.join(format!("{:012}-{}.gi", util::now(), unique_id())), &current)?;
-        for extra in old.iter().take((old.len() + 1).saturating_sub(BACKUPS)) {
+        // The very first one is the untouched file; it always stays.
+        for extra in old.iter().skip(1).take((old.len() + 1).saturating_sub(BACKUPS)) {
             let _ = fs::remove_file(extra);
         }
         Ok(())
     }
 
     pub fn read_gameinfo(&self) -> Result<String> {
-        let path = steam::gameinfo_path(self.game()?);
-        fs::read_to_string(&path).map_err(io("read", &path))
+        util::read_text(&steam::gameinfo_path(self.game()?))
     }
 
     pub fn write_gameinfo(&self, text: &str) -> Result<()> {
@@ -559,15 +742,22 @@ impl Core {
         util::write_atomic(&steam::gameinfo_path(self.game()?), text.as_bytes())
     }
 
-    /// Adds the citadel/addons line if it's missing.
+    /// Adds the line that makes the game load our mods if it's missing. With
+    /// our own folder in use, other managers' lines come out.
     pub fn ensure_mods_line(&mut self) -> Result<bool> {
         let text = self.read_gameinfo()?;
-        let Some(new) = gameinfo::add_mods_line(&text)? else { return Ok(false) };
-        let ours = self.state.config_on.is_some() && self.state.config_hash == hash(&text);
-        self.write_gameinfo(&new)?;
-        if ours {
-            self.state.config_hash = hash(&new);
+        let base = if self.state.own_folder {
+            gameinfo::strip_mounts(&text, gameinfo::OWN)?
+        } else if gameinfo::has_mount(&text, gameinfo::OWN) {
+            gameinfo::strip_ours(&text)
+        } else {
+            text.clone()
+        };
+        let new = gameinfo::add_mount(&base, self.mount())?.unwrap_or(base);
+        if new == text {
+            return Ok(false);
         }
+        self.write_gameinfo(&new)?;
         Ok(true)
     }
 
@@ -578,80 +768,114 @@ impl Core {
             return Ok(None);
         }
         let mut note = None;
-        if self.state.config_on.is_some() && self.state.config_hash != hash(&self.read_gameinfo()?) {
+        if self.state.config_on.is_some() && !self.config_in_place(&self.read_gameinfo()?) {
             self.state.config_on = None;
             note = Some("A game update replaced gameinfo.gi, so your config is off".to_string());
         }
-        if self.state.dirty || self.profile().mods.iter().any(|e| e.on) || !self.state.deployed.is_empty() {
+        if self.state.dirty || self.state.own_folder || self.profile().mods.iter().any(|e| e.on) || !self.state.deployed.is_empty() {
             self.apply()?;
-            if self.profile().mods.iter().any(|e| e.on) {
-                self.ensure_mods_line()?;
-            }
         }
         self.save()?;
         Ok(note)
     }
 
-    /// Moves mod files put there by hand or by another manager into the library.
-    /// The originals are kept in a backup folder.
-    pub fn take_over(&mut self) -> Result<usize> {
-        self.check_closed()?;
-        let files = self.foreign();
-        let backup = self.data.join("moved").join(unique_id());
-        fs::create_dir_all(&backup).map_err(io("create", &backup))?;
-        let known: HashSet<(u64, String)> = self.state.mods.iter().flat_map(|(id, m)| m.units.iter().map(move |u| (id, m, u))).filter_map(|(id, m, u)| {
-            let p = self.unit_path(id, m, &u.file);
-            Some((fs::metadata(&p).ok()?.len(), util::file_md5(&p).ok()?))
-        }).collect();
+    /// The same while the window is open, but without getting in the way when
+    /// another manager is being used beside this one.
+    pub fn watch_game(&mut self) -> Result<Option<String>> {
+        if self.state.own_folder && !self.foreign_mounts().is_empty() {
+            return Ok(None);
+        }
+        self.check_game()
+    }
 
+    /// Takes mod files put there by hand or by another manager into the library.
+    pub fn take_over(&mut self) -> Result<Taken> {
+        let (files, managed) = (self.foreign(), self.managed());
+        self.adopt(files, managed)
+    }
+
+    /// With `managed`, files are only copied and our own folder takes their
+    /// place. Otherwise they are moved, and a backup is kept.
+    pub fn adopt(&mut self, files: Vec<PathBuf>, managed: bool) -> Result<Taken> {
+        self.check_closed()?;
+        let mut taken = Taken::default();
         // Group each main file with its parts.
         let mut groups: BTreeMap<(PathBuf, String), Vec<PathBuf>> = BTreeMap::new();
-        for f in &files {
-            let (base, _, _) = split_vpk_name(&name_of(f));
-            groups.entry((f.parent().unwrap().to_path_buf(), base)).or_default().push(f.clone());
+        for f in files.into_iter().filter(|f| f.is_file()) {
+            let (base, _, _) = split_vpk_name(&name_of(&f));
+            groups.entry((f.parent().unwrap_or(Path::new("")).to_path_buf(), base)).or_default().push(f);
         }
-        let mut count = 0;
+        let backup = self.data.join("moved").join(unique_id());
         for (i, ((_, base), group)) in groups.into_iter().enumerate() {
-            let safe = backup.join(i.to_string());
-            fs::create_dir_all(&safe).map_err(io("create", &safe))?;
-            for f in &group {
-                util::place(f, &safe.join(name_of(f)))?;
-            }
-            let Some(main) = group.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none()) else { continue };
-            let main = safe.join(name_of(main));
-            let copy = (fs::metadata(&main).map_err(io("read", &main))?.len(), util::file_md5(&main)?);
-            if !known.contains(&copy) {
-                // Zip the group into a staging folder by way of `stage` on the main file.
-                let mut staged = stage(&self.data, &main)?;
-                for f in group.iter().filter(|f| split_vpk_name(&name_of(f)).1.is_some()) {
-                    let part = split_vpk_name(&name_of(f)).1.unwrap();
-                    util::place(f, &staged.dir.join(name_of(f)))?;
-                    staged.units[0].parts.push((part, name_of(f)));
-                }
-                let on = !group.is_empty();
-                self.add(staged, Some(format!("Imported {base}")), None, None, false)?;
-                // Turned on directly: these were already loading together.
-                if on {
-                    if let Some(e) = self.profile_mut().mods.last_mut() {
-                        e.on = true;
+            let mut take = || -> Result<()> {
+                let main = group.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none()).ok_or("its main file is missing")?;
+                let id = match self.find_copy(main)? {
+                    Some(id) => id,
+                    None => {
+                        let named: Vec<_> = group.iter().map(|f| (f.clone(), name_of(f))).collect();
+                        let staged = stage_files(&self.data, &base, &named)?;
+                        taken.mods += 1;
+                        self.add(staged, Some(format!("Imported {base}")), None, None, false)?
+                    }
+                };
+                if !managed {
+                    let safe = backup.join(i.to_string());
+                    fs::create_dir_all(&safe).map_err(io("create", &safe))?;
+                    for f in &group {
+                        util::place(f, &safe.join(name_of(f)))?;
+                    }
+                    for f in &group {
+                        fs::remove_file(f).map_err(io("move", f))?;
                     }
                 }
-                count += 1;
-            }
-            for f in &group {
-                fs::remove_file(f).map_err(io("move", f))?;
-            }
-        }
-        if self.game().is_ok() {
-            let text = self.read_gameinfo()?;
-            let new = gameinfo::strip_profile_mounts(&text)?;
-            if new != text {
-                self.write_gameinfo(&new)?;
+                // Turned on directly: these were already loading together.
+                if let Some(e) = self.profile_mut().mods.iter_mut().find(|e| e.id == id) {
+                    e.on = true;
+                }
+                Ok(())
+            };
+            if let Err(e) = take() {
+                taken.skipped.push(format!("{base}: {e}"));
             }
         }
-        self.apply()?;
-        Ok(count)
+        self.attempt(|c| {
+            c.state.own_folder |= managed;
+            c.apply()
+        })?;
+        Ok(taken)
     }
+
+    /// The library mod holding exactly this file.
+    fn find_copy(&self, file: &Path) -> Result<Option<String>> {
+        let size = fs::metadata(file).map_err(io("read", file))?.len();
+        let mut sum = None;
+        for (id, m) in &self.state.mods {
+            for u in &m.units {
+                let p = self.unit_path(id, m, &u.file);
+                if fs::metadata(&p).is_ok_and(|x| x.len() == size) {
+                    if sum.is_none() {
+                        sum = Some(util::file_md5(file)?);
+                    }
+                    if util::file_md5(&p).ok() == sum {
+                        return Ok(Some(id.clone()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Taken {
+    pub mods: usize,
+    pub skipped: Vec<String>,
+}
+
+/// Is `name` in `dir` a file we put there and nobody has replaced?
+fn owned(deployed: &[Deployed], dir: &Path, name: &str) -> bool {
+    let Ok(m) = fs::metadata(dir.join(name)) else { return false };
+    deployed.iter().any(|d| d.name.eq_ignore_ascii_case(name) && d.size == m.len())
 }
 
 pub fn hash(text: &str) -> String {

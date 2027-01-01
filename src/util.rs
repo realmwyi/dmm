@@ -32,12 +32,34 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        // Guides tell people to mark gameinfo.gi read-only; keep it that way.
+        let locked = fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+        if locked {
+            set_readonly(path, false)?;
+        }
+        let done = fs::rename(&tmp, path);
+        if locked {
+            set_readonly(path, true)?;
+        }
+        done
     };
     run().map_err(|e| {
         let _ = fs::remove_file(&tmp);
         io("save", path)(e)
     })
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_readonly(path: &Path, on: bool) -> std::io::Result<()> {
+    let mut p = fs::metadata(path)?.permissions();
+    p.set_readonly(on);
+    fs::set_permissions(path, p)
+}
+
+/// Text that may hold stray non-UTF-8 bytes or start with a byte-order mark.
+pub fn read_text(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(io("read", path))?;
+    Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
 
 fn tmp_name(path: &Path) -> PathBuf {
@@ -52,6 +74,9 @@ pub fn place(from: &Path, to: &Path) -> Result<()> {
     let tmp = tmp_name(to);
     let run = || -> std::io::Result<()> {
         fs::copy(from, &tmp)?;
+        if fs::metadata(&tmp)?.permissions().readonly() {
+            set_readonly(&tmp, false)?;
+        }
         fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
         fs::rename(&tmp, to)
     };

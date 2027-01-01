@@ -1,7 +1,7 @@
 //! Copies a Deadlock Mod Manager library. Its files are only ever read.
-use crate::core::{stage, unique_id, Core};
+use crate::core::{stage_files, Core};
 use crate::model::{Entry, Profile, Source};
-use crate::util::{self, io};
+use crate::util;
 use crate::{heroes, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -13,6 +13,8 @@ pub const FOLDER: &str = "dev.stormix.deadlock-mod-manager";
 pub struct Report {
     pub mods: usize,
     pub profiles: usize,
+    /// Position of the first new profile.
+    pub first: Option<usize>,
     pub skipped: Vec<String>,
 }
 
@@ -61,9 +63,11 @@ fn source_of(remote: &str, m: &Value) -> Option<Source> {
     let id: u64 = id.parse().ok()?;
     let chosen = m.pointer("/selectedDownloads/0").or_else(|| m.pointer("/downloads/0"));
     let file_name = chosen.and_then(|d| d.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-    // DMM keeps no file id, so anything newer than the download counts as an update.
+    // The file id is only in the download link, .../dl/12345.
+    let url = chosen.and_then(|d| d.get("url")).and_then(Value::as_str).unwrap_or("");
+    let file_id = url.split_once("/dl/").map_or(0, |u| u.1.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0));
     let date = m.get("downloadedAt").and_then(Value::as_str).and_then(parse_date).unwrap_or_else(util::now);
-    Some(Source { kind: kind.into(), id, file_id: 0, file_name, file_date: date })
+    Some(Source { kind: kind.into(), id, file_id, file_name, file_date: date })
 }
 
 /// Seconds since 1970 for "2025-03-01T12:00:00Z".
@@ -134,6 +138,27 @@ fn locate(addons: &Path, folder: Option<&str>, stores: &[PathBuf], id: &str, man
 }
 
 impl Core {
+    /// Imports everything and switches to it, so the game loads the same mods
+    /// as before, from our folder.
+    pub fn bring_over(&mut self, folders: &[PathBuf]) -> Result<Report> {
+        self.check_closed()?;
+        let loading = self.foreign();
+        let mut report = self.import_dmm(folders)?;
+        if let Some(first) = report.first {
+            self.switch_profile(first)?;
+            if self.state.own_folder {
+                // Files DMM doesn't list, such as ones added by hand.
+                let more = self.adopt(loading, true)?;
+                report.mods += more.mods;
+                report.skipped.extend(more.skipped);
+            }
+        } else {
+            self.apply()?;
+        }
+        Ok(report)
+    }
+
+    /// Importing again only adds what is new since.
     pub fn import_dmm(&mut self, folders: &[PathBuf]) -> Result<Report> {
         let dmm = folders.first().ok_or("Deadlock Mod Manager wasn't found on this PC")?;
         self.check_closed()?;
@@ -157,8 +182,9 @@ impl Core {
         profiles.sort_by_key(|p| (p.0 != active, p.0.clone()));
 
         let fresh = self.state.mods.is_empty() && self.state.profiles.len() == 1;
-        let mut report = Report { mods: 0, profiles: 0, skipped: Vec::new() };
-        let mut imported: HashMap<String, Option<String>> = HashMap::new();
+        let mut report = Report { mods: 0, profiles: 0, first: None, skipped: Vec::new() };
+        let mut imported: HashMap<String, Option<String>> = self.state.mods.iter().filter(|(_, m)| !m.from.is_empty()).map(|(id, m)| (m.from.clone(), Some(id.clone()))).collect();
+        let old: std::collections::HashSet<String> = imported.keys().cloned().collect();
         for (pid, profile) in profiles {
             let folder = profile.get("folderName").and_then(Value::as_str).filter(|f| plain(f));
             let base = folder.map_or(addons.clone(), |f| addons.join(f));
@@ -204,6 +230,17 @@ impl Core {
             if entries.is_empty() {
                 continue;
             }
+            if let Some(p) = self.state.profiles.iter_mut().find(|p| p.from == pid) {
+                // Here already: keep the player's changes, add the new mods.
+                let new = |id: &str| imported.iter().any(|(k, v)| v.as_deref() == Some(id) && !old.contains(k));
+                for e in entries.into_values().filter(|e| new(&e.id)) {
+                    match p.mods.iter_mut().find(|x| x.id == e.id) {
+                        Some(x) => x.on = e.on,
+                        None => p.mods.push(e),
+                    }
+                }
+                continue;
+            }
             let title = profile.get("name").and_then(Value::as_str).unwrap_or("Default").to_string();
             let mut list: Vec<Entry> = entries.into_values().collect();
             for id in self.state.mods.keys() {
@@ -212,7 +249,8 @@ impl Core {
                 }
             }
             let title = format!("DMM {}", title.replace(" Profile", ""));
-            self.state.profiles.push(Profile { name: title, mods: list });
+            self.state.profiles.push(Profile { name: title, mods: list, from: pid });
+            report.first.get_or_insert(self.state.profiles.len() - 1);
             report.profiles += 1;
         }
         // Every profile must list every mod.
@@ -228,37 +266,31 @@ impl Core {
         if fresh && report.profiles > 0 {
             self.state.profiles.remove(0);
             self.state.active = 0;
+            report.first = Some(0);
         }
+        // From here on our copies load, and its files stay where they are.
+        self.state.own_folder |= self.managed();
         self.save()?;
         Ok(report)
     }
 
-    /// Copies DMM's files into the library under clean names.
+    /// Copies DMM's files into the library under their original names.
     fn copy_in(&mut self, found: &Found, name: &str, m: &Value, remote: &str) -> Result<String> {
-        let tmp = self.data.join("staging").join(unique_id());
-        fs::create_dir_all(&tmp).map_err(io("create", &tmp))?;
-        let result = (|| {
-            // Zip-like staging: copy, then let `stage` check and group them.
-            let pack = tmp.join("pack.zip");
-            let mut z = zip::ZipWriter::new(fs::File::create(&pack).map_err(io("write", &pack))?);
-            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
-            let prefix = format!("{remote}_");
-            for (i, f) in found.files.iter().enumerate() {
-                let file = found.names.get(i).cloned().unwrap_or_else(|| {
-                    let n = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    n.strip_prefix(&prefix).map(str::to_string).unwrap_or(n)
-                });
-                z.start_file(format!("{}", util::safe_name(&file)), options).map_err(|e| e.to_string())?;
-                let mut src = fs::File::open(f).map_err(io("read", f))?;
-                std::io::copy(&mut src, &mut z).map_err(io("copy", f))?;
-            }
-            z.finish().map_err(|e| e.to_string())?;
-            let staged = stage(&self.data, &pack)?;
-            let hero = ["heroOverride", "detectedHero", "hero"].iter().filter_map(|k| m.get(*k).and_then(Value::as_str)).find_map(heroes::normalize);
-            let skin = hero.filter(|_| m.get("category").and_then(Value::as_str).is_none_or(|c| c.eq_ignore_ascii_case("Skins")));
-            self.add(staged, Some(name.to_string()), skin.map(str::to_string), source_of(remote, m), false)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        result
+        let prefix = format!("{remote}_");
+        let files: Vec<(PathBuf, String)> = found.files.iter().enumerate().map(|(i, f)| {
+            let file = found.names.get(i).cloned().unwrap_or_else(|| {
+                let n = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                n.strip_prefix(&prefix).map(str::to_string).unwrap_or(n)
+            });
+            (f.clone(), file)
+        }).collect();
+        let staged = stage_files(&self.data, name, &files)?;
+        let hero = ["heroOverride", "detectedHero", "hero"].iter().filter_map(|k| m.get(*k).and_then(Value::as_str)).find_map(heroes::normalize);
+        let skin = hero.filter(|_| m.get("category").and_then(Value::as_str).is_none_or(|c| c.eq_ignore_ascii_case("Skins")));
+        let id = self.add(staged, Some(name.to_string()), skin.map(str::to_string), source_of(remote, m), false)?;
+        if let Some(m) = self.state.mods.get_mut(&id) {
+            m.from = remote.to_string();
+        }
+        Ok(id)
     }
 }
