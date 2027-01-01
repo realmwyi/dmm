@@ -143,6 +143,26 @@ fn tidy_name(raw: &str) -> String {
 /// A file as it was when read: path, size and time.
 type Stamp = (PathBuf, u64, Option<std::time::SystemTime>);
 
+/// Another enabled mod that this one can't sensibly be used with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clash {
+    pub id: String,
+    /// Both are skins for this hero; otherwise they are the same mod twice.
+    pub hero: Option<String>,
+    /// It is higher in the list, so its files are the ones used.
+    pub wins: bool,
+}
+
+/// Files that come along with mods but don't decide how the game looks: notes
+/// and caches of modding tools, and the stock textures they bundle.
+fn leftover(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stock = ["materials/default/", "materials/debug/", "materials/dev/"].iter().any(|d| path.starts_with(d)) && name.ends_with(".vtex_c");
+    // Translations are the only .txt files the game reads.
+    let note = [".txt", ".md", ".url", ".html"].iter().any(|e| name.ends_with(e)) && !path.starts_with("resource/");
+    stock || note || name.ends_with(".soc") || name == "image_compiler.vdata_c" || path.starts_with("deadlockforge/")
+}
+
 /// A mod file in the game folder that the library doesn't know.
 #[derive(Clone, Debug)]
 pub struct Unknown {
@@ -173,7 +193,7 @@ pub struct Core {
 #[derive(Default)]
 pub struct Survey {
     pub running: bool,
-    pub conflicts: BTreeMap<String, Vec<String>>,
+    pub conflicts: BTreeMap<String, Vec<Clash>>,
     pub unknown: Vec<Unknown>,
     /// Another mod manager looks after files in the game folder.
     pub managed: bool,
@@ -664,33 +684,44 @@ impl Core {
         self.listing.entry(stamp).or_insert_with(|| Arc::new(vpk::read(path).unwrap_or_default().files)).clone()
     }
 
-    /// For each enabled mod, the names of other enabled mods replacing the same
-    /// files with something different.
-    pub fn conflicts(&mut self) -> BTreeMap<String, Vec<String>> {
-        let on: Vec<(String, Vec<PathBuf>)> = self.profile().mods.iter().filter(|e| e.on).filter_map(|e| {
+    /// A mod's name with its number in the game, since names can repeat.
+    pub fn label(&self, id: &str) -> String {
+        let name = self.state.mods.get(id).map_or("", |m| &m.name);
+        match self.pak_numbers().get(id) {
+            Some(n) if !name.contains(&format!("(pak{:02})", n[0])) => format!("{name} (pak{:02})", n[0]),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Enabled mods that don't belong together: two skins for one hero, or two
+    /// versions of one mod. Mods that merely share a few files are fine, and so
+    /// is a small add-on next to the mod it belongs to.
+    pub fn conflicts(&mut self) -> BTreeMap<String, Vec<Clash>> {
+        let on: Vec<(String, Option<String>, Vec<PathBuf>)> = self.profile().mods.iter().filter(|e| e.on).filter_map(|e| {
             let m = self.state.mods.get(&e.id)?;
-            Some((e.id.clone(), m.units.iter().filter(|u| u.on).map(|u| self.unit_path(&e.id, m, &u.file)).collect()))
+            Some((e.id.clone(), m.hero.clone(), m.units.iter().filter(|u| u.on).map(|u| self.unit_path(&e.id, m, &u.file)).collect()))
         }).collect();
-        let lists: Vec<(usize, Arc<Vec<(String, u32)>>)> = on.iter().enumerate().flat_map(|(i, (_, files))| files.iter().map(move |f| (i, f))).map(|(i, f)| (i, self.entries_of(f))).collect();
-        let mut owners: HashMap<&str, Vec<(usize, u32)>> = HashMap::new();
-        for (i, list) in &lists {
-            for (p, crc) in list.iter() {
-                owners.entry(p).or_default().push((*i, *crc));
-            }
-        }
-        let mut pairs: BTreeMap<usize, HashSet<usize>> = BTreeMap::new();
-        for v in owners.values().filter(|v| v.len() > 1) {
-            for a in v {
-                for b in v.iter().filter(|b| b.0 != a.0 && b.1 != a.1) {
-                    pairs.entry(a.0).or_default().insert(b.0);
+        let lists: Vec<Vec<Arc<Vec<(String, u32)>>>> = on.iter().map(|m| m.2.iter().map(|f| self.entries_of(f)).collect()).collect();
+        let files: Vec<HashMap<&str, u32>> = lists.iter().map(|l| l.iter().flat_map(|u| u.iter()).filter(|f| !leftover(&f.0)).map(|f| (f.0.as_str(), f.1)).collect()).collect();
+        let mut out: BTreeMap<String, Vec<Clash>> = BTreeMap::new();
+        for a in 0..on.len() {
+            for b in a + 1..on.len() {
+                let hero = on[a].1.clone().filter(|_| on[a].1 == on[b].1);
+                if hero.is_none() {
+                    let (small, big) = if files[a].len() < files[b].len() { (&files[a], &files[b]) } else { (&files[b], &files[a]) };
+                    // Versions of one mod have most files in common.
+                    if small.is_empty() || small.len() * 2 < big.len() || small == big {
+                        continue;
+                    }
+                    if small.keys().filter(|p| big.contains_key(*p)).count() * 2 < big.len() {
+                        continue;
+                    }
                 }
+                out.entry(on[a].0.clone()).or_default().push(Clash { id: on[b].0.clone(), hero: hero.clone(), wins: false });
+                out.entry(on[b].0.clone()).or_default().push(Clash { id: on[a].0.clone(), hero, wins: true });
             }
         }
-        pairs.into_iter().map(|(a, others)| {
-            let mut others: Vec<usize> = others.into_iter().collect();
-            others.sort();
-            (on[a].0.clone(), others.iter().filter_map(|&b| self.state.mods.get(&on[b].0).map(|m| m.name.clone())).collect())
-        }).collect()
+        out
     }
 
     /// Everything slow the library screen needs, gathered off the UI thread.
@@ -978,7 +1009,9 @@ impl Core {
         for (i, ((_, base), group)) in groups.into_iter().enumerate() {
             let mut take = || -> Result<()> {
                 let main = group.iter().find(|f| split_vpk_name(&name_of(f)).1.is_none()).ok_or("its main file is missing")?;
-                let id = match self.find_copy(main)? {
+                let copy = self.find_copy(main)?;
+                let fresh = copy.is_none();
+                let id = match copy {
                     Some(id) => id,
                     None => {
                         let named: Vec<_> = group.iter().map(|f| (f.clone(), name_of(f))).collect();
@@ -1007,8 +1040,16 @@ impl Core {
                     for f in &group {
                         util::place(f, &safe.join(name_of(f)))?;
                     }
-                    for f in &group {
-                        fs::remove_file(f).map_err(io("move", f))?;
+                    if let Err(e) = group.iter().try_for_each(|f| util::remove(f).map_err(io("move", f))) {
+                        // All or nothing, or it would be there twice.
+                        for f in group.iter().filter(|f| !f.exists()) {
+                            let _ = util::place(&safe.join(name_of(f)), f);
+                        }
+                        if fresh {
+                            let _ = self.delete(&id);
+                            taken.mods -= 1;
+                        }
+                        return Err(e);
                     }
                 }
                 // Turned on directly: these were already loading together.

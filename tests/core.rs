@@ -1,5 +1,5 @@
 use dmm::archive::{self, Want};
-use dmm::core::{stage, Core};
+use dmm::core::{stage, Clash, Core};
 use dmm::{gamebanana, gameinfo, import, share, steam, util, vpk};
 use std::fs;
 use std::io::Write;
@@ -262,13 +262,14 @@ fn unsafe_and_bad_files_are_rejected() {
 fn install_toggle_reorder_delete() {
     let s = Sandbox::new("toggle");
     let mut c = s.core();
-    let a = s.add(&mut c, &s.vpk("Alpha_Mod.vpk", &["a/a.txt"]), true);
-    let b = s.add(&mut c, &s.vpk_with("Beta.vpk", &["b/b.txt", "a/a.txt"], 1), true);
+    let a = s.add(&mut c, &s.vpk("Alpha_Mod.vpk", &["a/a.vmat_c"]), true);
+    let b = s.add(&mut c, &s.vpk_with("Beta.vpk", &["b/b.vmat_c", "a/a.vmat_c"], 1), true);
     assert_eq!(c.state.mods[&a].name, "Alpha Mod");
     assert_eq!(paks(&s.addons()), ["pak01_dir.vpk", "pak02_dir.vpk"]);
     let line = fs::read_to_string(steam::gameinfo_path(&s.game())).unwrap();
     assert!(gameinfo::has_mods_line(&line));
-    assert_eq!(c.conflicts()[&a], ["Beta"]);
+    assert_eq!(c.conflicts()[&a], [Clash { id: b.clone(), hero: None, wins: false }]);
+    assert!(c.conflicts()[&b][0].wins);
 
     let first = |s: &Sandbox| fs::read(s.addons().join("pak01_dir.vpk")).unwrap();
     let a_bytes = first(&s);
@@ -454,12 +455,68 @@ fn identical_files_are_no_conflict() {
     let mut c = s.core();
     for (n, seed) in [("a", 1), ("b", 1), ("c", 2)] {
         let p = s.root.join(format!("src/{n}.vpk"));
-        fs::write(&p, vpk::build_with(&["x/y.txt"], seed)).unwrap();
+        fs::write(&p, vpk::build_with(&["x/y.vmat_c"], seed)).unwrap();
         s.add(&mut c, &p, true);
     }
-    let mut names: Vec<_> = c.conflicts().into_values().collect();
+    let mut names: Vec<Vec<String>> = c.conflicts().into_values().map(|v| v.iter().map(|o| c.state.mods[&o.id].name.clone()).collect()).collect();
     names.sort();
     assert_eq!(names, [vec!["a".to_string(), "b".into()], vec!["c".into()], vec!["c".into()]]);
+}
+
+#[test]
+fn write_protected_files_move_into_the_library_too() {
+    let s = Sandbox::new("protected");
+    fs::create_dir_all(s.addons()).unwrap();
+    let p = s.addons().join("pak01_dir.vpk");
+    fs::write(&p, vpk::build(&["sounds/a.vsnd_c"])).unwrap();
+    let mut m = fs::metadata(&p).unwrap().permissions();
+    m.set_readonly(true);
+    fs::set_permissions(&p, m).unwrap();
+    let mut c = s.core();
+    c.check_game().unwrap();
+    let t = c.take_over().unwrap();
+    assert_eq!((t.mods, t.skipped.len()), (1, 0));
+    assert_eq!(c.state.mods.len(), 1);
+    assert_eq!(paks(&s.addons()), ["pak01_dir.vpk"]);
+    assert!(!fs::metadata(&p).unwrap().permissions().readonly());
+    assert!(c.survey().unknown.is_empty());
+}
+
+#[test]
+fn only_skins_of_one_hero_and_versions_of_one_mod_conflict() {
+    let s = Sandbox::new("clash");
+    let mut c = s.core();
+    let names: Vec<String> = (0..10).map(|i| format!("particles/p{i}.vpcf_c")).collect();
+    let all: Vec<&str> = names.iter().map(String::as_str).chain(["deadlockforge/made_with_dlf.txt"]).collect();
+    let main = s.add(&mut c, &s.vpk_with("main.vpk", &all, 1), true);
+    // A small add-on, mods sharing a few files or only tool leftovers.
+    s.add(&mut c, &s.vpk_with("addon.vpk", &all[..4], 2), true);
+    s.add(&mut c, &s.vpk_with("other.vpk", &["particles/p0.vpcf_c", "sounds/a.vsnd_c", "sounds/b.vsnd_c", "sounds/c.vsnd_c", "sounds/d.vsnd_c", "sounds/e.vsnd_c"], 3), true);
+    s.add(&mut c, &s.vpk_with("tool.vpk", &["deadlockforge/made_with_dlf.txt", "materials/default/default_tga_1.vtex_c"], 4), true);
+    s.add(&mut c, &s.vpk_with("tool2.vpk", &["deadlockforge/made_with_dlf.txt", "materials/default/default_tga_1.vtex_c"], 5), true);
+    assert!(c.conflicts().is_empty(), "{:?}", c.conflicts());
+    // An older version of the same mod.
+    let old = s.add(&mut c, &s.vpk_with("old.vpk", &all[..8], 6), true);
+    let found = c.conflicts();
+    assert_eq!(found[&main], [Clash { id: old.clone(), hero: None, wins: false }]);
+    assert!(found[&old].contains(&Clash { id: main.clone(), hero: None, wins: true }));
+    c.delete(&old).unwrap();
+}
+
+#[test]
+fn two_skins_for_one_hero_conflict() {
+    let s = Sandbox::new("skins");
+    fs::create_dir_all(s.addons()).unwrap();
+    // Already in the game folder, so both are on.
+    for (n, f, seed) in [(1, "models/heroes_staging/haze/a.vmdl_c", 1), (2, "models/heroes_staging/haze/b.vmat_c", 2), (3, "models/heroes_staging/shiv/a.vmdl_c", 3)] {
+        fs::write(s.addons().join(format!("pak{n:02}_dir.vpk")), vpk::build_with(&[f], seed)).unwrap();
+    }
+    let mut c = s.core();
+    c.check_game().unwrap();
+    assert_eq!(c.take_over().unwrap().mods, 3);
+    let found = c.conflicts();
+    assert_eq!(found.len(), 2);
+    assert!(found.values().all(|v| v.len() == 1 && v[0].hero.as_deref() == Some("Haze")));
 }
 
 #[test]

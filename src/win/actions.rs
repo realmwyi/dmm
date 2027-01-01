@@ -319,6 +319,19 @@ impl App {
         });
     }
 
+    /// Which mod this one clashes with, why, and who wins.
+    pub fn explain_conflict(&mut self, id: &str) {
+        let Some(clashes) = self.survey.conflicts.get(id) else { return };
+        let lines: Vec<String> = clashes.iter().map(|c| {
+            let why = match &c.hero {
+                Some(h) => format!("Another {h} skin is on"),
+                None => "Another version of this mod is on".to_string(),
+            };
+            format!("{why}: {}. {} wins because it's higher.", self.core.label(&c.id), if c.wins { "That one" } else { "This one" })
+        }).collect();
+        self.alert(&format!("{}\n\nTurn one off.", lines.join("\n")));
+    }
+
     /// What is known about a mod file this app didn't install.
     pub fn explain_unknown(&mut self, n: usize) {
         let Some(u) = self.survey.unknown.get(n) else { return };

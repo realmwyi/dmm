@@ -286,6 +286,25 @@ impl Canvas {
         self.draw(r, s, f, color, a | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
+    /// Brightened, centred text with a soft halo in its own color.
+    pub fn glow(&self, r: R, s: &str, f: Font, color: u32) {
+        let mix = |a: u32, b: u32, part: f32| {
+            let mut c = a;
+            blend(&mut c, b, part);
+            c
+        };
+        let at = |x: i32, y: i32, c: u32| self.text(R::new(r.x + x, r.y + y, r.w, r.h), s, f, c, Align::Center);
+        // Faintest ring first, so the nearer ones cover it.
+        let step = (self.scale.round() as i32).max(1);
+        for (ring, part) in [(2, 0.22), (1, 0.45)] {
+            let (d, c) = (ring * step, mix(th().bg, color, part));
+            for (x, y) in [(-d, 0), (d, 0), (0, -d), (0, d), (-d, -d), (d, -d), (-d, d), (d, d)] {
+                at(x, y, c);
+            }
+        }
+        at(0, 0, mix(color, th().text, 0.5));
+    }
+
     /// Wrapped text; returns the height used.
     pub fn paragraph(&self, r: R, s: &str, f: Font, color: u32) -> i32 {
         let text = wide(s);

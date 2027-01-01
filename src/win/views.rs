@@ -155,7 +155,7 @@ impl App {
         self.canvas.fill(R::new(0, 0, w, top), th().panel);
         self.canvas.fill(R::new(0, top - 1, w, 1), th().line);
         let mut x = self.p(6);
-        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Performance"), (Tab::Downloads, "Downloads")] {
+        for (tab, label) in [(Tab::Mods, "Mods"), (Tab::Heroes, "Heroes"), (Tab::Browse, "Browse"), (Tab::Perf, "Configs"), (Tab::Downloads, "Downloads")] {
             let count = if tab == Tab::Downloads { self.active_downloads() } else { 0 };
             let label = &if count > 0 { format!("{label} ({count})") } else { label.to_string() };
             let tw = self.text_width(label) + self.p(4);
@@ -384,12 +384,16 @@ impl App {
                 self.canvas.text(c, "Files missing", Font::Small, th().bad, Align::Center);
                 self.hit_in(c, view, act(|a| a.alert("This mod's files are gone from the app folder. Delete it and add it again.")));
                 end = c.x - self.p(6);
-            } else if let Some(others) = self.survey.conflicts.get(id) {
+            } else if self.survey.conflicts.contains_key(id) {
                 let cw = self.text_width("Conflict");
                 let c = R::new(end - cw, r.y, cw, row);
-                self.canvas.text(c, "Conflict", Font::Small, th().warn, Align::Center);
-                let text = format!("Changes the same files as {}. The higher one wins.", others.join(", "));
-                self.hit_in(c, view, act(move |a| a.alert(&text)));
+                if self.hover(c) && view.has(self.mouse.0, self.mouse.1) {
+                    self.canvas.glow(c, "Conflict", Font::Small, th().warn);
+                } else {
+                    self.canvas.text(c, "Conflict", Font::Small, th().warn, Align::Center);
+                }
+                let i = id.clone();
+                self.hit_in(c, view, act(move |a| a.explain_conflict(&i)));
                 end = c.x - self.p(6);
             }
             let nx = r.x + pad + self.p(42);

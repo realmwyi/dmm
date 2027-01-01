@@ -1,5 +1,12 @@
 # Changes
 
+## 1.4.1
+
+- "Conflict" only shows for two skins of one hero, or two versions of the same mod.
+- "Conflict" glows when you hover over it. Click it to see why.
+- The Performance tab is now called Configs.
+- Write-protected mod files can be added to the library.
+
 ## 1.4.0
 
 - If DMM crashes, it says so and what it was doing, instead of just disappearing.

@@ -62,6 +62,14 @@ pub fn read_text(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
 
+/// Deletes a file, write-protected or not.
+pub fn remove(path: &Path) -> std::io::Result<()> {
+    if fs::metadata(path)?.permissions().readonly() {
+        set_readonly(path, false)?;
+    }
+    fs::remove_file(path)
+}
+
 fn tmp_name(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".dmm-part");
