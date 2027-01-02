@@ -1,6 +1,10 @@
 # DMM
 
-A small Deadlock mod manager for Windows: one `.exe`, nothing to install.
+Deadlock Mod Manager built to use the lowest resources possible. (Currently 5-10 MB ram, 2 MB on disk, 0%-0.1% CPU, launch time 40-60ms)
+Fully vibecoded, but security and functionality is a big priority in every prompt ^_^
+Download instantly in releases page, pre-releases are less tested but work
+Has most important features other mod managers have
+Rest of bio written by Claude
 
 ## Use
 
